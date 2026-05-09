@@ -1,0 +1,51 @@
+# --- Dependencies ---
+node_modules/
+
+# --- Frontend build (Vite) ---
+dist/
+dist-ssr/
+*.local
+
+# --- Logs & debug ---
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# --- Environment & secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+
+# --- Rust / Tauri ---
+src-tauri/target/
+
+# Tauri CLI generated capability schemas (regenerated locally)
+src-tauri/gen/
+
+# --- Test & coverage ---
+coverage/
+.nyc_output/
+
+# --- TypeScript / tooling caches ---
+*.tsbuildinfo
+.vite/
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# --- Editor (keep shared VS Code extension recommendations) ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

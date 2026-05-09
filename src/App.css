@@ -1,0 +1,228 @@
+:root {
+  --scope-anim-duration: 340ms;
+  --scope-anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  font-family:
+    "Segoe UI Variable",
+    "Segoe UI",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  font-size: 14px;
+  line-height: 1.35;
+  font-weight: 450;
+  color: #e8eaef;
+  -webkit-font-smoothing: antialiased;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+/* Round only bottom corners so the open menu is not clipped at the top */
+#root {
+  border-radius: 0 0 14px 14px;
+}
+
+.shell {
+  position: relative;
+  box-sizing: border-box;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* Extra top inset so menu chrome (radius / blur) is not flush with the webview edge */
+  /* Reserve space for the absolutely positioned orb */
+  padding: 20px 12px 58px;
+  user-select: none;
+  /* Clicks pass through empty chrome when collapsed; orb and open menu stay interactive */
+  pointer-events: none;
+}
+
+.shell.shell-open {
+  pointer-events: auto;
+}
+
+/* Fills space above the orb; menu grows from the bottom of this area */
+.panel-track {
+  flex: 1 1 auto;
+  width: 48px;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: 0fr;
+  pointer-events: none;
+  transition: grid-template-rows var(--scope-anim-duration) var(--scope-anim-ease);
+}
+
+.panel-track[data-open="true"] {
+  grid-template-rows: 1fr;
+  pointer-events: auto;
+}
+
+.panel-inner {
+  min-height: 0;
+  /* Let toolbar radii / backdrop extend past the grid cell — `overflow: hidden` here was clipping the top */
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 48px;
+  margin-bottom: 10px;
+  padding: 10px 0;
+  border-radius: 14px;
+  background: rgba(22, 24, 30, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  /* Inset-only shadow avoids a large blur that gets clipped by the webview / ancestors */
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25) inset;
+  backdrop-filter: blur(12px);
+  flex-shrink: 0;
+  transform: translate3d(0, 8px, 0);
+  opacity: 0;
+  transition:
+    transform var(--scope-anim-duration) var(--scope-anim-ease),
+    opacity calc(var(--scope-anim-duration) * 0.85) ease-out;
+}
+
+.panel-track[data-open="true"] .toolbar {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+}
+
+.tool {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.15s ease;
+}
+
+.tool:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.tool:active {
+  background: rgba(255, 255, 255, 0.05);
+  transform: scale(0.96);
+}
+
+.tool-muted {
+  opacity: 0.5;
+}
+
+.tool-icon {
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
+/* Outer housing: matte black ring like a scope body */
+.orb {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  width: 48px;
+  height: 48px;
+  margin: 0;
+  padding: 5px;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  box-sizing: border-box;
+  background: linear-gradient(160deg, #242428 0%, #0c0c0e 42%, #151518 100%);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.95),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    inset 0 -2px 4px rgba(0, 0, 0, 0.75),
+    0 2px 10px rgba(0, 0, 0, 0.5);
+  transform: translateX(-50%);
+  pointer-events: auto;
+  transition: transform var(--scope-anim-duration) var(--scope-anim-ease);
+}
+
+.shell-open .orb {
+  transform: translateX(-50%) scale(1.04);
+}
+
+.orb:focus-visible {
+  outline: 2px solid #6ea8ff;
+  outline-offset: 2px;
+}
+
+/* Glass objective: specular + cool tint + edge vignette */
+.orb-inner {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  box-sizing: border-box;
+  background:
+    radial-gradient(
+      120% 85% at 30% 18%,
+      rgba(255, 255, 255, 0.65) 0%,
+      rgba(255, 255, 255, 0.12) 22%,
+      transparent 48%
+    ),
+    radial-gradient(
+      circle at 50% 108%,
+      rgba(90, 140, 200, 0.4) 0%,
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 50% 50%,
+      rgba(200, 225, 245, 0.22) 0%,
+      rgba(130, 165, 195, 0.14) 38%,
+      rgba(55, 75, 95, 0.5) 72%,
+      rgba(20, 28, 38, 0.85) 100%
+    );
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.4),
+    inset 0 2px 5px rgba(255, 255, 255, 0.18),
+    inset 0 -4px 10px rgba(0, 0, 0, 0.55),
+    inset 0 0 14px rgba(25, 45, 65, 0.45);
+}
+
+.orb:hover .orb-inner {
+  filter: brightness(1.08) saturate(1.05);
+}
+
+.orb:active .orb-inner {
+  filter: brightness(0.9) saturate(0.95);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --scope-anim-duration: 1ms;
+  }
+
+  .toolbar {
+    transform: none;
+    opacity: 1;
+  }
+
+  .shell-open .orb {
+    transform: translateX(-50%);
+  }
+}

@@ -1,0 +1,5 @@
+# Cargo build output
+/target/
+
+# Tauri capability schema autogen (also listed at repo root)
+/gen/
