@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for Scope main window",
-  "windows": ["main", "macro-result"],
+  "windows": ["main", "macro-result", "overlay"],
   "permissions": [
     "core:default",
     "core:window:allow-set-ignore-cursor-events",

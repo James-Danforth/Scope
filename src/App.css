@@ -544,6 +544,23 @@ body {
   -webkit-user-select: text;
 }
 
+/* Transparent overlay window (label: overlay) */
+.overlay-root {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  pointer-events: none;
+}
+
+.overlay-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
 .macro-flow-panel--window {
   position: relative;
   width: 100%;
