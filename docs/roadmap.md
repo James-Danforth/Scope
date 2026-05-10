@@ -6,7 +6,7 @@ Phases are **suggestions**, not commitments. Reorder based on what validates the
 
 - [x] Vision and positioning documented.
 - [x] First OS: **Windows 10/11**; macOS / Linux deferred until core loop works (see `docs/architecture.md` — platform strategy).
-- [ ] Spike: global hotkey + full-screen capture to file (no AI).
+- [x] Spike: global hotkey + full-screen capture to file (wired through macro + Gemini in app).
 - [ ] Legal: review screen capture and API terms for chosen provider.
 
 ## Phase 1 — Prototype (“see and ask”)
@@ -25,6 +25,8 @@ Phases are **suggestions**, not commitments. Reorder based on what validates the
 **Goal:** Your `Fn + S + email` style workflow.
 
 - Configurable chords and named templates (system prompt + user slot).
+- Clear overlay “guide” mode: draw boxes / highlights over relevant UI regions (no clicks yet).
+- Optional “commentary” overlay: show callouts near highlighted text (e.g., email tone suggestions).
 - Optional region picker before capture.
 - Basic settings: model, temperature, capture target (active window vs display).
 
@@ -36,6 +38,8 @@ Phases are **suggestions**, not commitments. Reorder based on what validates the
 
 - Clear pre-send summary: “This image will be sent to {provider}.”
 - Redaction or crop tools; blocklist by app title or executable (platform-dependent).
+- Assisted navigation (opt-in): autoscroll + step-by-step click suggestions (user confirms each action).
+- Page reading helpers: scroll/click to collect context for summaries (e.g., email threads) with a visible “recording” indicator.
 - Crash reporting with PII scrubbing; opt-in telemetry.
 
 **Exit criteria:** Privacy-and-security checklist in `docs/privacy-and-security.md` is largely implementable from the UI.

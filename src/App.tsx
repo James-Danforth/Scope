@@ -96,8 +96,15 @@ function App() {
       try {
         const list = await invoke<MacroDef[]>("load_macros");
         if (!cancelled) {
-          setMacros(list);
+          const next = list.map((row) => ({
+            ...row,
+            shortcut: row.shortcut ?? "",
+            trigger: row.trigger ?? "",
+          }));
+          setMacros(next);
           setMenuLoaded(true);
+          // Apply shortcuts immediately so existing macros work without pressing Save.
+          void invoke("apply_macro_hotkeys", { macros: next });
         }
       } catch (e) {
         if (!cancelled) {
@@ -110,6 +117,16 @@ function App() {
       cancelled = true;
     };
   }, [menuOpen]);
+
+  // Live hotkey updates while editing (does not persist until Save).
+  const shortcutsKey = macros.map((m) => `${m.id}:${(m.shortcut || "").trim()}`).join("|");
+  useEffect(() => {
+    if (!menuOpen || !menuLoaded) return;
+    const t = window.setTimeout(() => {
+      void invoke("apply_macro_hotkeys", { macros }).catch((e) => setToast(String(e)));
+    }, 450);
+    return () => window.clearTimeout(t);
+  }, [menuOpen, menuLoaded, shortcutsKey]);
 
   useEffect(() => {
     if (!helpOpen) {
@@ -145,10 +162,17 @@ function App() {
   }, [dialogOpen]);
 
   const saveMacrosDisk = async (next: MacroDef[]) => {
-    await invoke("save_macros", { macros: next });
-    setMacros(next);
-    setToast("Macros saved.");
-    window.setTimeout(() => setToast((t) => (t === "Macros saved." ? null : t)), 2200);
+    try {
+      await invoke("save_macros", { macros: next });
+      setMacros(next);
+      setToast("Macros saved; hotkeys updated.");
+      window.setTimeout(
+        () => setToast((t) => (t === "Macros saved; hotkeys updated." ? null : t)),
+        2400,
+      );
+    } catch (e) {
+      setToast(String(e));
+    }
   };
 
   const addMacro = () => {
@@ -161,8 +185,8 @@ function App() {
       {
         id,
         name: "New macro",
-        trigger: "",
         description: "",
+        shortcut: "",
       },
     ]);
   };
@@ -229,13 +253,15 @@ function App() {
               then (soon) send that context to an AI without leaving the app you are in.
             </p>
             <p>
-              <strong>Macro hotkey</strong>{" "}
-              <kbd className="kbd-hint">Ctrl</kbd> + <kbd className="kbd-hint">Shift</kbd> +{" "}
-              <kbd className="kbd-hint">M</kbd> runs the <strong>first macro</strong>: capture primary
-              display, send guardrails + macro text + PNG to <strong>Gemini</strong> (
-              <code>GEMINI_API_KEY</code> in <code>src-tauri/.env</code>), then open the{" "}
-              <strong>wide result window</strong> at the top-right. (Uses the API — requests do not
-              appear in the gemini.google.com chat UI.)
+              <strong>Macros</strong> — In <strong>Menu</strong>, each row has a name, a definition
+              (what to ask), and a <strong>global hotkey</strong> (for example{" "}
+              <kbd className="kbd-hint">ctrl</kbd>+<kbd className="kbd-hint">shift</kbd>+
+              <kbd className="kbd-hint">m</kbd>). Pressing that chord captures the screen and sends
+              guardrails + your text + PNG to <strong>Gemini</strong> (
+              <code>GEMINI_API_KEY</code> in <code>src-tauri/.env</code>), then opens the{" "}
+              <strong>wide result window</strong>. Hotkeys are saved to disk with{" "}
+              <strong>Save</strong> and persist across restarts. API traffic does not show in the
+              consumer Gemini chat site.
             </p>
             <p>
               <strong>Capture</strong> alone (toolbar camera) still saves{" "}
@@ -251,9 +277,9 @@ function App() {
               )}
             </p>
             <p>
-              <strong>Menu</strong> is where you define macros: a name, the chord you want to show
-              (for example <code>Fn + S + email</code>), and what the macro should do. Hotkey
-              binding comes in a later milestone.
+              <strong>Menu</strong> is where you edit macros. Use <strong>Save</strong> after
+              changes so hotkeys and definitions are written to your Scope app data folder and
+              stay after reboot.
             </p>
             <div className="ai-test-block">
               <p className="ai-test-lead">
@@ -315,11 +341,10 @@ function App() {
             ) : (
               <>
                 <p className="sheet-lead">
-                  The <strong>first macro in this list</strong> is used when you press{" "}
-                  <kbd className="kbd-hint">Ctrl</kbd>+<kbd className="kbd-hint">Shift</kbd>+
-                  <kbd className="kbd-hint">M</kbd> — screen capture, then Gemini with your macro text
-                  and the PNG. Put your main macro first, then Save (<code>GEMINI_API_KEY</code> in{" "}
-                  <code>src-tauri/.env</code>).
+                  Set a <strong>global hotkey per macro</strong> (lowercase, e.g.{" "}
+                  <code>ctrl+shift+m</code>). <strong>Save</strong> writes <code>macros.json</code> and
+                  re-registers shortcuts until you quit. Needs <code>GEMINI_API_KEY</code> in{" "}
+                  <code>src-tauri/.env</code>.
                 </p>
                 <div className="macro-list">
                   {macros.map((m) => (
@@ -332,21 +357,28 @@ function App() {
                         />
                       </label>
                       <label className="field">
-                        <span>Chord / trigger (label)</span>
-                        <input
-                          value={m.trigger}
-                          placeholder="Fn + S + email"
-                          onChange={(e) => patchMacro(m.id, { trigger: e.target.value })}
-                        />
-                      </label>
-                      <label className="field">
-                        <span>Description / intent</span>
+                        <span>Definition</span>
                         <textarea
-                          rows={2}
+                          rows={3}
                           value={m.description}
+                          placeholder="What the model should do with the screenshot…"
                           onChange={(e) => patchMacro(m.id, { description: e.target.value })}
                         />
                       </label>
+                      <label className="field">
+                        <span>Hotkey</span>
+                        <input
+                          value={m.shortcut}
+                          placeholder="ctrl+shift+m"
+                          spellCheck={false}
+                          autoCapitalize="off"
+                          onChange={(e) => patchMacro(m.id, { shortcut: e.target.value })}
+                        />
+                      </label>
+                      <p className="sheet-muted macro-hint">
+                        Empty hotkey = disabled. No two macros can share the same chord. Avoid{" "}
+                        <code>ctrl+alt+…</code> on Windows (often eaten as AltGr).
+                      </p>
                       <button type="button" className="btn-danger" onClick={() => removeMacro(m.id)}>
                         Remove
                       </button>
