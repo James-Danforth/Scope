@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { MacroDef } from "./types";
+import type { AiChatParams, MacroDef } from "./types";
 import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
 
@@ -48,6 +48,10 @@ function App() {
   const [captureBusy, setCaptureBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [capturesDir, setCapturesDir] = useState<string | null>(null);
+  const [aiTestPrompt, setAiTestPrompt] = useState("Say hello in one short sentence.");
+  const [aiTestReply, setAiTestReply] = useState<string | null>(null);
+  const [aiTestError, setAiTestError] = useState<string | null>(null);
+  const [aiTestBusy, setAiTestBusy] = useState(false);
 
   const dialogOpen = helpOpen || menuOpen;
 
@@ -84,6 +88,8 @@ function App() {
   useEffect(() => {
     if (!helpOpen) {
       setCapturesDir(null);
+      setAiTestReply(null);
+      setAiTestError(null);
       return;
     }
     let cancelled = false;
@@ -155,10 +161,26 @@ function App() {
     }
   };
 
+  const runAiTest = async () => {
+    const content = aiTestPrompt.trim() || "Hello";
+    setAiTestBusy(true);
+    setAiTestError(null);
+    setAiTestReply(null);
+    try {
+      const payload: AiChatParams = {
+        messages: [{ role: "user", content }],
+      };
+      const reply = await invoke<string>("ai_chat", { params: payload });
+      setAiTestReply(reply);
+    } catch (e) {
+      setAiTestError(String(e));
+    } finally {
+      setAiTestBusy(false);
+    }
+  };
+
   return (
-    <div
-      className={`shell ${open ? "shell-open" : ""} ${dialogOpen ? "shell-dialog" : ""}`}
-    >
+    <div className={`shell ${open ? "shell-open" : ""} ${dialogOpen ? "shell-dialog" : ""}`}>
       {helpOpen ? (
         <aside
           ref={sheetRef}
@@ -181,9 +203,31 @@ function App() {
               then (soon) send that context to an AI without leaving the app you are in.
             </p>
             <p>
-              <strong>Capture</strong> saves a PNG of your primary display as{" "}
-              <code>{"capture-<timestamp>.png"}</code>. Files older than one week are removed when
+              <strong>Macro hotkey</strong>{" "}
+              <kbd className="kbd-hint">Ctrl</kbd> + <kbd className="kbd-hint">Alt</kbd> +{" "}
+              <kbd className="kbd-hint">Shift</kbd> + <kbd className="kbd-hint">C</kbd> runs the{" "}
+              <strong>first macro</strong>: capture, prompt from name + description, then a{" "}
+              <strong>separate wide window</strong> at the top-right of your screen with the result
+              (mock AI by default; set <code>SCOPE_REAL_AI_ON_HOTKEY=1</code> in{" "}
+              <code>src-tauri/.env</code> for a real text call).
+            </p>
+            <p>
+              <strong>Capture</strong> alone (toolbar camera) still saves{" "}
+              <code>{"capture-<timestamp>.png"}</code>; files older than one week are removed when
               Scope starts.
+            </p>
+            <p className="help-macro-preview">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void invoke("simulate_macro_flow_ui")}
+              >
+                Preview macro result UI
+              </button>
+              <span className="sheet-muted">
+                {" "}
+                Opens the same top-right result window without taking a capture.
+              </span>
             </p>
             <p className="help-path">
               <strong>Capture folder</strong>
@@ -198,6 +242,40 @@ function App() {
               (for example <code>Fn + S + email</code>), and what the macro should do. Hotkey
               binding comes in a later milestone.
             </p>
+            <div className="ai-test-block">
+              <p className="ai-test-lead">
+                <strong>Test AI</strong> — uses keys and <code>AI_PROVIDER</code> from{" "}
+                <code>src-tauri/.env</code> (restart the app after editing the file).
+              </p>
+              <label className="field ai-test-field">
+                <span>Message</span>
+                <textarea
+                  rows={3}
+                  value={aiTestPrompt}
+                  onChange={(e) => setAiTestPrompt(e.target.value)}
+                  disabled={aiTestBusy}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={aiTestBusy}
+                onClick={() => void runAiTest()}
+              >
+                {aiTestBusy ? "Sending…" : "Send to model"}
+              </button>
+              {aiTestError ? (
+                <p className="ai-test-error" role="alert">
+                  {aiTestError}
+                </p>
+              ) : null}
+              {aiTestReply ? (
+                <div className="ai-test-reply">
+                  <strong>Reply</strong>
+                  <pre className="ai-test-reply-body">{aiTestReply}</pre>
+                </div>
+              ) : null}
+            </div>
           </div>
         </aside>
       ) : null}
@@ -224,8 +302,12 @@ function App() {
             ) : (
               <>
                 <p className="sheet-lead">
-                  Each macro will eventually run the capture pipeline, then call the AI with your
-                  template. For now, edit names and notes here; global hotkeys are not wired yet.
+                  The <strong>first macro in this list</strong> is used when you press{" "}
+                  <kbd className="kbd-hint">Ctrl</kbd>+<kbd className="kbd-hint">Alt</kbd>+
+                  <kbd className="kbd-hint">Shift</kbd>+<kbd className="kbd-hint">C</kbd> — capture,
+                  prompt from name + description, then a result card (mock AI unless{" "}
+                  <code>SCOPE_REAL_AI_ON_HOTKEY=1</code> in <code>src-tauri/.env</code>). Put your
+                  main macro first, then Save.
                 </p>
                 <div className="macro-list">
                   {macros.map((m) => (

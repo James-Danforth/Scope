@@ -18,7 +18,6 @@ export function useOverlayClickThrough(
   toolbarOpenRef.current = toolbarOpen;
   sheetOpenRef.current = sheetOpen;
 
-  // One subscription; toolbarOpen/sheetOpen come from refs updated each render.
   useEffect(() => {
     let cancelled = false;
     const win = getCurrentWindow();

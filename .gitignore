@@ -19,6 +19,7 @@ lerna-debug.log*
 .env
 .env.*
 !.env.example
+!src-tauri/.env.example
 *.pem
 
 # --- Rust / Tauri ---
