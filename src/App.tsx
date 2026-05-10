@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { MacroDef } from "./types";
+import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
 
 function IconHelp() {
@@ -38,23 +41,282 @@ function IconCapture() {
 
 function App() {
   const [open, setOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [macros, setMacros] = useState<MacroDef[]>([]);
+  const [menuLoaded, setMenuLoaded] = useState(false);
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [capturesDir, setCapturesDir] = useState<string | null>(null);
+
+  const dialogOpen = helpOpen || menuOpen;
+
+  const orbRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const sheetRef = useRef<HTMLElement>(null);
+  useOverlayClickThrough(orbRef, panelRef, sheetRef, open, dialogOpen);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      setMenuLoaded(false);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const list = await invoke<MacroDef[]>("load_macros");
+        if (!cancelled) {
+          setMacros(list);
+          setMenuLoaded(true);
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setToast(String(e));
+          setMenuOpen(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!helpOpen) {
+      setCapturesDir(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const dir = await invoke<string>("get_captures_dir");
+        if (!cancelled) setCapturesDir(dir);
+      } catch {
+        if (!cancelled) setCapturesDir(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [helpOpen]);
+
+  useEffect(() => {
+    if (!dialogOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHelpOpen(false);
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialogOpen]);
+
+  const saveMacrosDisk = async (next: MacroDef[]) => {
+    await invoke("save_macros", { macros: next });
+    setMacros(next);
+    setToast("Macros saved.");
+    window.setTimeout(() => setToast((t) => (t === "Macros saved." ? null : t)), 2200);
+  };
+
+  const addMacro = () => {
+    const id =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `macro-${Date.now()}`;
+    setMacros((m) => [
+      ...m,
+      {
+        id,
+        name: "New macro",
+        trigger: "",
+        description: "",
+      },
+    ]);
+  };
+
+  const removeMacro = (id: string) => {
+    setMacros((m) => m.filter((x) => x.id !== id));
+  };
+
+  const patchMacro = (id: string, patch: Partial<Omit<MacroDef, "id">>) => {
+    setMacros((m) => m.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  };
+
+  const runCapture = async () => {
+    setCaptureBusy(true);
+    setToast(null);
+    try {
+      await invoke("capture_primary_display");
+    } catch (e) {
+      setToast(String(e));
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
 
   return (
-    <div className={`shell ${open ? "shell-open" : ""}`}>
+    <div
+      className={`shell ${open ? "shell-open" : ""} ${dialogOpen ? "shell-dialog" : ""}`}
+    >
+      {helpOpen ? (
+        <aside
+          ref={sheetRef}
+          className="side-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="help-title"
+        >
+          <div className="sheet-head">
+            <h2 id="help-title" className="sheet-title">
+              Scope
+            </h2>
+            <button type="button" className="sheet-close" onClick={() => setHelpOpen(false)}>
+              Close
+            </button>
+          </div>
+          <div className="sheet-body sheet-scroll">
+            <p>
+              Scope sits on your desktop as a small lens. Open the toolbar to capture your screen,
+              then (soon) send that context to an AI without leaving the app you are in.
+            </p>
+            <p>
+              <strong>Capture</strong> saves a PNG of your primary display as{" "}
+              <code>{"capture-<timestamp>.png"}</code>. Files older than one week are removed when
+              Scope starts.
+            </p>
+            <p className="help-path">
+              <strong>Capture folder</strong>
+              {capturesDir ? (
+                <code className="path-block">{capturesDir}</code>
+              ) : (
+                <span className="sheet-muted"> Loading…</span>
+              )}
+            </p>
+            <p>
+              <strong>Menu</strong> is where you define macros: a name, the chord you want to show
+              (for example <code>Fn + S + email</code>), and what the macro should do. Hotkey
+              binding comes in a later milestone.
+            </p>
+          </div>
+        </aside>
+      ) : null}
+
+      {menuOpen ? (
+        <aside
+          ref={sheetRef}
+          className="side-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="menu-title"
+        >
+          <div className="sheet-head">
+            <h2 id="menu-title" className="sheet-title">
+              Macros
+            </h2>
+            <button type="button" className="sheet-close" onClick={() => setMenuOpen(false)}>
+              Close
+            </button>
+          </div>
+          <div className="sheet-body sheet-scroll">
+            {!menuLoaded ? (
+              <p className="sheet-muted">Loading…</p>
+            ) : (
+              <>
+                <p className="sheet-lead">
+                  Each macro will eventually run the capture pipeline, then call the AI with your
+                  template. For now, edit names and notes here; global hotkeys are not wired yet.
+                </p>
+                <div className="macro-list">
+                  {macros.map((m) => (
+                    <div key={m.id} className="macro-card">
+                      <label className="field">
+                        <span>Name</span>
+                        <input
+                          value={m.name}
+                          onChange={(e) => patchMacro(m.id, { name: e.target.value })}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Chord / trigger (label)</span>
+                        <input
+                          value={m.trigger}
+                          placeholder="Fn + S + email"
+                          onChange={(e) => patchMacro(m.id, { trigger: e.target.value })}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Description / intent</span>
+                        <textarea
+                          rows={2}
+                          value={m.description}
+                          onChange={(e) => patchMacro(m.id, { description: e.target.value })}
+                        />
+                      </label>
+                      <button type="button" className="btn-danger" onClick={() => removeMacro(m.id)}>
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="sheet-actions">
+                  <button type="button" className="btn-secondary" onClick={() => addMacro()}>
+                    Add macro
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void saveMacrosDisk(macros)}
+                  >
+                    Save
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </aside>
+      ) : null}
+
       <div
+        ref={panelRef}
         className="panel-track"
         data-open={open ? "true" : "false"}
         aria-hidden={!open}
       >
         <div className="panel-inner">
           <div className="toolbar" role="toolbar" aria-label="Scope actions">
-            <button type="button" className="tool" title="Help" aria-label="Help">
+            <button
+              type="button"
+              className="tool"
+              title="Help"
+              aria-label="Help"
+              onClick={() => {
+                setMenuOpen(false);
+                setHelpOpen(true);
+              }}
+            >
               <IconHelp />
             </button>
-            <button type="button" className="tool" title="Menu" aria-label="Menu">
+            <button
+              type="button"
+              className="tool"
+              title="Menu"
+              aria-label="Menu"
+              onClick={() => {
+                setHelpOpen(false);
+                setMenuOpen(true);
+              }}
+            >
               <IconMenu />
             </button>
-            <button type="button" className="tool tool-muted" title="Capture" aria-label="Capture">
+            <button
+              type="button"
+              className="tool tool-muted"
+              title="Capture"
+              aria-label="Capture"
+              disabled={captureBusy}
+              onClick={() => void runCapture()}
+            >
               <IconCapture />
             </button>
           </div>
@@ -62,6 +324,7 @@ function App() {
       </div>
 
       <button
+        ref={orbRef}
         type="button"
         className="orb"
         aria-expanded={open}
@@ -70,6 +333,12 @@ function App() {
       >
         <span className="orb-inner" />
       </button>
+
+      {toast ? (
+        <div className="toast" role="status">
+          {toast}
+        </div>
+      ) : null}
     </div>
   );
 }
