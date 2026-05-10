@@ -7,7 +7,9 @@ use crate::MacroDef;
 const G: &str = "Scope desktop assistant. Obey task; use screenshot for visible facts only; don't invent UI. No secrets/tokens; refuse harm briefly. Output text only—never return an image or image data. Concise; light markdown ok.";
 
 fn user_lines(m: &MacroDef) -> String {
-    format!("Macro:{}\nKey:{}\n{}", m.name, m.trigger, m.description)
+    let hk = m.shortcut.trim();
+    let hk = if hk.is_empty() { "(none)" } else { hk };
+    format!("Macro:{}\nHotkey:{hk}\n{}", m.name, m.description)
 }
 
 pub fn build_macro_flow_messages(m: &MacroDef) -> Vec<AiMessage> {

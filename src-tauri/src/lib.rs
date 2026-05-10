@@ -20,11 +20,6 @@ fn load_dotenv() {
     let _ = dotenvy::dotenv();
 }
 
-/// Macro hotkey — **Ctrl+Shift+M** (avoids **Ctrl+Alt+…**, which Windows often maps to AltGr so the chord never fires).
-/// Refactor later when macros / user settings own shortcuts.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const MACRO_HOTKEY: &str = "ctrl+shift+m";
-
 /// Main chrome width (Help / Menu sheets stay this size).
 const OVERLAY_WIDTH: u32 = 340;
 
@@ -136,10 +131,14 @@ fn prune_captures_older_than_week(app: &tauri::AppHandle) {
 pub struct MacroDef {
     pub id: String,
     pub name: String,
-    /// Human-readable chord, e.g. "Fn + S + email"
+    /// Legacy label field (ignored in UI); kept so old `macros.json` still deserializes.
+    #[serde(default)]
     pub trigger: String,
-    /// Shown in the menu; later wired to AI intent / prompt template
+    /// User intent / instructions sent to the model.
     pub description: String,
+    /// Global hotkey for this macro, e.g. `ctrl+shift+m` (same format as Tauri global-shortcut). Empty = none.
+    #[serde(default)]
+    pub shortcut: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,8 +150,9 @@ fn default_macros() -> Vec<MacroDef> {
     vec![MacroDef {
         id: "example-email".into(),
         name: "Polish email".into(),
-        trigger: "Fn + S + email".into(),
+        trigger: String::new(),
         description: "Capture the screen and ask the model to improve tone and clarity.".into(),
+        shortcut: "ctrl+shift+m".into(),
     }]
 }
 
@@ -163,14 +163,105 @@ fn load_macros_impl(app: &AppHandle) -> Result<Vec<MacroDef>, String> {
     }
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let parsed: MacrosFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    Ok(parsed.macros)
+    let mut macros = parsed.macros;
+    // Backward-compat migration: older `macros.json` files won't have `shortcut`.
+    // If *no* shortcuts are configured, assign the default to the first macro so the app stays usable.
+    let any_shortcut = macros.iter().any(|m| !m.shortcut.trim().is_empty());
+    if !any_shortcut {
+        if let Some(first) = macros.first_mut() {
+            first.shortcut = "ctrl+shift+m".into();
+            // Best-effort write; don't fail load if disk write fails.
+            if let Ok(dir) = scope_dir(app) {
+                let _ = fs::create_dir_all(&dir);
+                let body = MacrosFile {
+                    macros: macros.clone(),
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&body) {
+                    let _ = fs::write(&path, json);
+                }
+            }
+        }
+    }
+    Ok(macros)
 }
 
-fn first_macro(app: &AppHandle) -> MacroDef {
+fn macro_by_id(app: &AppHandle, id: &str) -> Option<MacroDef> {
     load_macros_impl(app)
         .ok()
-        .and_then(|v| v.into_iter().next())
-        .unwrap_or_else(|| default_macros().into_iter().next().expect("default has one macro"))
+        .and_then(|v| v.into_iter().find(|m| m.id == id))
+}
+
+fn validate_macros_for_save(macros: &[MacroDef]) -> Result<(), String> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    for m in macros {
+        let s = m.shortcut.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !seen.insert(s.to_string()) {
+            return Err(format!("Duplicate hotkey: `{s}` (only one macro per shortcut)."));
+        }
+        if let Err(e) = s.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            return Err(format!("Invalid hotkey `{s}`: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// Re-register OS global shortcuts from `macros.json` (call after save and on startup).
+fn sync_macro_shortcuts(app: &AppHandle) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+    let gs = app.global_shortcut();
+    gs.unregister_all()
+        .map_err(|e| format!("unregister shortcuts: {e}"))?;
+
+    let macros = load_macros_impl(app).unwrap_or_else(|_| default_macros());
+    for m in macros {
+        let chord = m.shortcut.trim().to_string();
+        if chord.is_empty() {
+            continue;
+        }
+        let id = m.id.clone();
+        gs.on_shortcut(chord.as_str(), move |app, _, ev| {
+            if ev.state == ShortcutState::Pressed {
+                let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
+                run_macro_hotkey_flow(app, id.clone());
+            }
+        })
+        .map_err(|e| format!("register `{chord}`: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Preview/apply hotkeys without writing to disk (used for live updates in the Menu).
+#[tauri::command]
+fn apply_macro_hotkeys(app: tauri::AppHandle, macros: Vec<MacroDef>) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+    validate_macros_for_save(&macros)?;
+
+    let gs = app.global_shortcut();
+    gs.unregister_all()
+        .map_err(|e| format!("unregister shortcuts: {e}"))?;
+
+    for m in macros {
+        let chord = m.shortcut.trim().to_string();
+        if chord.is_empty() {
+            continue;
+        }
+        let id = m.id.clone();
+        gs.on_shortcut(chord.as_str(), move |app, _, ev| {
+            if ev.state == ShortcutState::Pressed {
+                let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
+                run_macro_hotkey_flow(app, id.clone());
+            }
+        })
+        .map_err(|e| format!("register `{chord}`: {e}"))?;
+    }
+
+    Ok(())
 }
 
 /// Payload for `scope:macro-flow-result` — UI shows macro name, prompt, and model reply.
@@ -239,10 +330,20 @@ fn show_macro_result_window(app: &AppHandle, payload: MacroFlowResult) -> Result
     Ok(())
 }
 
-fn run_macro_hotkey_flow(app: &AppHandle) {
+fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let m = first_macro(&app);
+        let Some(m) = macro_by_id(&app, &macro_id) else {
+            let payload = MacroFlowResult {
+                macro_name: "(error)".into(),
+                prompt_sent: String::new(),
+                reply: format!("Macro `{macro_id}` was not found. Save macros again from the menu."),
+                capture_ok: false,
+                capture_error: None,
+            };
+            let _ = show_macro_result_window(&app, payload);
+            return;
+        };
 
         let (capture_path, capture_error) = match capture_primary_display_impl(&app) {
             Ok(p) => (Some(p), None),
@@ -351,12 +452,15 @@ fn ai_chat(params: AiChatParams) -> Result<String, String> {
 
 #[tauri::command]
 fn save_macros(app: tauri::AppHandle, macros: Vec<MacroDef>) -> Result<(), String> {
+    validate_macros_for_save(&macros)?;
     let dir = scope_dir(&app)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = macros_path(&app)?;
     let body = MacrosFile { macros };
     let json = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())
+    fs::write(&path, json).map_err(|e| e.to_string())?;
+    sync_macro_shortcuts(&app)?;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -374,22 +478,12 @@ pub fn run() {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                use tauri_plugin_global_shortcut::{Builder, ShortcutState};
-                match Builder::new().with_shortcuts([MACRO_HOTKEY]) {
-                    Ok(builder) => {
-                        let plugin = builder
-                            .with_handler(|app, _shortcut, event| {
-                                if event.state == ShortcutState::Pressed {
-                                    let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
-                                    run_macro_hotkey_flow(app);
-                                }
-                            })
-                            .build();
-                        if let Err(e) = app.handle().plugin(plugin) {
-                            eprintln!("scope: global shortcut plugin failed: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("scope: could not parse/register {MACRO_HOTKEY}: {e}"),
+                use tauri_plugin_global_shortcut::Builder;
+                let plugin = Builder::new().build();
+                if let Err(e) = app.handle().plugin(plugin) {
+                    eprintln!("scope: global shortcut plugin failed: {e}");
+                } else if let Err(e) = sync_macro_shortcuts(app.handle()) {
+                    eprintln!("scope: macro hotkeys: {e}");
                 }
             }
 
@@ -397,6 +491,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ai_chat,
+            apply_macro_hotkeys,
             capture_primary_display,
             get_captures_dir,
             hide_macro_result_window,

@@ -1,8 +1,15 @@
 export interface MacroDef {
   id: string;
   name: string;
-  trigger: string;
+  /** Legacy field from older saves; ignored in the UI. */
+  trigger?: string;
+  /** Intent / instructions sent to the model with the capture. */
   description: string;
+  /**
+   * Global hotkey for this macro (Tauri format), e.g. `ctrl+shift+m`.
+   * Empty = no hotkey. Each shortcut can only be assigned to one macro.
+   */
+  shortcut: string;
 }
 
 /** Matches Rust `AiChatParams` for `invoke("ai_chat", …)`. */
