@@ -1,7 +1,7 @@
 use reqwest::blocking::Client;
 use reqwest::Url;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 use super::types::AiMessage;
@@ -60,17 +60,55 @@ fn to_gemini_contents(messages: &[AiMessage]) -> Result<(Vec<serde_json::Value>,
     Ok((out, system))
 }
 
-pub fn chat(messages: &[AiMessage]) -> Result<String, String> {
+/// Prefer Google’s `error.message` so the UI is not flooded with JSON.
+fn gemini_http_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = v.pointer("/error/message").and_then(|m| m.as_str()) {
+            return format!("Gemini API {status}: {msg}");
+        }
+    }
+    let short: String = body.chars().take(350).collect();
+    if short.len() < body.len() {
+        format!("Gemini API {status}: {short}…")
+    } else {
+        format!("Gemini API {status}: {short}")
+    }
+}
+
+fn attach_inline_png(contents: &mut [serde_json::Value], b64: &str) -> Result<(), String> {
+    for entry in contents.iter_mut().rev() {
+        if entry.get("role").and_then(|r| r.as_str()) != Some("user") {
+            continue;
+        }
+        let parts = entry
+            .get_mut("parts")
+            .and_then(|p| p.as_array_mut())
+            .ok_or_else(|| "gemini: missing parts".to_string())?;
+        parts.push(json!({
+            "inline_data": {
+                "mime_type": "image/png",
+                "data": b64
+            }
+        }));
+        return Ok(());
+    }
+    Err("Gemini vision: no user turn to attach image to".to_string())
+}
+
+pub fn chat(messages: &[AiMessage], inline_png_b64: Option<&str>) -> Result<String, String> {
     let key = std::env::var("GEMINI_API_KEY")
         .map_err(|_| "Missing GEMINI_API_KEY (set in src-tauri/.env)".to_string())?;
     if key.trim().is_empty() {
         return Err("GEMINI_API_KEY is empty".to_string());
     }
 
-    let model = std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.0-flash".to_string());
+    let model = std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
     let model = model.trim_start_matches("models/").to_string();
 
-    let (contents, system) = to_gemini_contents(messages)?;
+    let (mut contents, system) = to_gemini_contents(messages)?;
+    if let Some(b64) = inline_png_b64 {
+        attach_inline_png(&mut contents, b64)?;
+    }
 
     let client = Client::builder()
         .timeout(Duration::from_secs(120))
@@ -98,7 +136,7 @@ pub fn chat(messages: &[AiMessage]) -> Result<String, String> {
     let status = res.status();
     let text = res.text().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        return Err(format!("Gemini API {status}: {text}"));
+        return Err(gemini_http_error_message(status, &text));
     }
 
     let parsed: GeminiResponse = serde_json::from_str(&text).map_err(|e| {

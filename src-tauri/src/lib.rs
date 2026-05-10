@@ -1,4 +1,5 @@
 mod ai;
+mod macro_prompt;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,10 +20,10 @@ fn load_dotenv() {
     let _ = dotenvy::dotenv();
 }
 
-/// Default global shortcut: **Ctrl+Alt+Shift+C** → capture primary display (same as toolbar).
+/// Macro hotkey — **Ctrl+Shift+M** (avoids **Ctrl+Alt+…**, which Windows often maps to AltGr so the chord never fires).
 /// Refactor later when macros / user settings own shortcuts.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const CAPTURE_HOTKEY: &str = "ctrl+alt+shift+c";
+const MACRO_HOTKEY: &str = "ctrl+shift+m";
 
 /// Main chrome width (Help / Menu sheets stay this size).
 const OVERLAY_WIDTH: u32 = 340;
@@ -181,29 +182,6 @@ pub struct MacroFlowResult {
     pub reply: String,
     pub capture_ok: bool,
     pub capture_error: Option<String>,
-    /// When true, `reply` is canned (no provider API call). Set `SCOPE_REAL_AI_ON_HOTKEY=1` to call the real backend later.
-    pub mock: bool,
-}
-
-fn build_mock_macro_reply(m: &MacroDef, capture_ok: bool) -> String {
-    let cap = if capture_ok {
-        "Capture: OK — PNG saved under your Scope captures folder."
-    } else {
-        "Capture: failed — see capture error in this panel. (Mock reply still shown for UI.)"
-    };
-    format!(
-        "── Mock AI response (no API call) ──\n\n\
-{cap}\n\n\
-**Macro:** {}\n**Trigger (label):** {}\n\n\
-**Pretend model output:**\n\
-Based on the latest screenshot and your intent (“{}…”), \
-here is a concise fake summary: the UI is readable and the workflow is testable. \
-When Gemini/OpenAI/etc. is wired to this path, this block will show the real model text.\n\n\
-*(End of mock.)*",
-        m.name,
-        m.trigger,
-        m.description.chars().take(120).collect::<String>()
-    )
 }
 
 fn place_macro_result_top_right(win: &WebviewWindow) -> tauri::Result<()> {
@@ -261,56 +239,38 @@ fn show_macro_result_window(app: &AppHandle, payload: MacroFlowResult) -> Result
     Ok(())
 }
 
-fn schedule_macro_result_window(app: AppHandle, payload: MacroFlowResult) {
-    std::thread::spawn(move || {
-        if let Err(e) = show_macro_result_window(&app, payload) {
-            eprintln!("scope: macro result window: {e}");
-        }
-    });
-}
-
 fn run_macro_hotkey_flow(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let m = first_macro(&app);
-        let prompt_sent = format!(
-            "You are Scope’s desktop assistant. Follow this macro.\n\n\
-Macro name: {}\n\
-Trigger (label): {}\n\n\
-User intent / instructions:\n{}",
-            m.name, m.trigger, m.description
-        );
 
-        let capture_result = capture_primary_display_impl(&app);
-        let capture_ok = capture_result.is_ok();
-        let capture_error = capture_result.err();
+        let (capture_path, capture_error) = match capture_primary_display_impl(&app) {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(e)),
+        };
+        let capture_ok = capture_path.is_some();
 
-        let use_real_ai = std::env::var("SCOPE_REAL_AI_ON_HOTKEY")
-            .map(|v| {
-                let v = v.to_ascii_lowercase();
-                v == "1" || v == "true" || v == "yes"
-            })
-            .unwrap_or(false);
-
-        let (reply, mock) = if use_real_ai {
+        let (prompt_sent, reply) = if let Some(path) = capture_path {
+            let image_path = Some(path.to_string_lossy().into_owned());
+            let prompt_sent = macro_prompt::full_prompt_for_log(&m);
             let params = AiChatParams {
-                provider: None,
-                messages: vec![
-                    ai::types::AiMessage {
-                        role: "user".into(),
-                        content: format!("{prompt_sent}\n\n(Image: latest capture was saved to disk; vision not wired yet — describe what you would do once image input exists.)"),
-                    },
-                ],
+                provider: Some("gemini".into()),
+                messages: macro_prompt::build_macro_flow_messages(&m),
+                image_path,
             };
-            match ai::chat(params) {
-                Ok(text) => (text, false),
-                Err(e) => (
-                    format!("AI error (real call): {e}\n\n{}", build_mock_macro_reply(&m, capture_ok)),
-                    true,
-                ),
-            }
+            let reply = match ai::chat(params) {
+                Ok(text) => text,
+                Err(e) => format!("Error: {e}"),
+            };
+            (prompt_sent, reply)
         } else {
-            (build_mock_macro_reply(&m, capture_ok), true)
+            let err = capture_error
+                .clone()
+                .unwrap_or_else(|| "capture failed".to_string());
+            (
+                format!("(AI not called — no PNG.) {err}"),
+                format!("Capture failed: {err}"),
+            )
         };
 
         let payload = MacroFlowResult {
@@ -319,11 +279,15 @@ User intent / instructions:\n{}",
             reply,
             capture_ok,
             capture_error,
-            mock,
         };
 
         if let Err(e) = show_macro_result_window(&app, payload) {
             eprintln!("scope: macro result window: {e}");
+            let _ = app.emit_to(
+                "main",
+                "scope:macro-flow-window-error",
+                format!("Could not open result window: {e}"),
+            );
         }
     });
 }
@@ -338,7 +302,7 @@ fn get_captures_dir(app: tauri::AppHandle) -> Result<String, String> {
         .map(|_| path_for_help_display(&path))
 }
 
-fn capture_primary_display_impl(app: &AppHandle) -> Result<(), String> {
+fn capture_primary_display_impl(app: &AppHandle) -> Result<PathBuf, String> {
     let screens = Screen::all().map_err(|e| e.to_string())?;
     let screen = screens
         .iter()
@@ -357,13 +321,13 @@ fn capture_primary_display_impl(app: &AppHandle) -> Result<(), String> {
         .as_millis();
     let path = dir.join(format!("capture-{ms}.png"));
     image.save(&path).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(path)
 }
 
 /// Saves a PNG of the **primary** display under app local data (`captures/`).
 #[tauri::command]
 fn capture_primary_display(app: tauri::AppHandle) -> Result<(), String> {
-    capture_primary_display_impl(&app)
+    capture_primary_display_impl(&app).map(|_| ())
 }
 
 #[tauri::command]
@@ -377,30 +341,6 @@ fn hide_macro_result_window(app: tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     };
     w.hide().map_err(|e| e.to_string())
-}
-
-/// Dev helper: same UI payload as the hotkey, **without** capture and **always** mock — for layout testing from Help.
-#[tauri::command]
-fn simulate_macro_flow_ui(app: tauri::AppHandle) -> Result<(), String> {
-    let m = first_macro(&app);
-    let prompt_sent = format!(
-        "You are Scope’s desktop assistant. Follow this macro.\n\n\
-Macro name: {}\n\
-Trigger (label): {}\n\n\
-User intent / instructions:\n{}",
-        m.name, m.trigger, m.description
-    );
-    let reply = build_mock_macro_reply(&m, true);
-    let payload = MacroFlowResult {
-        macro_name: m.name.clone(),
-        prompt_sent,
-        reply,
-        capture_ok: true,
-        capture_error: None,
-        mock: true,
-    };
-    schedule_macro_result_window(app, payload);
-    Ok(())
 }
 
 /// One-shot chat completion (non-streaming). Keys and default provider come from `src-tauri/.env`.
@@ -435,11 +375,12 @@ pub fn run() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 use tauri_plugin_global_shortcut::{Builder, ShortcutState};
-                match Builder::new().with_shortcuts([CAPTURE_HOTKEY]) {
+                match Builder::new().with_shortcuts([MACRO_HOTKEY]) {
                     Ok(builder) => {
                         let plugin = builder
                             .with_handler(|app, _shortcut, event| {
                                 if event.state == ShortcutState::Pressed {
+                                    let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
                                     run_macro_hotkey_flow(app);
                                 }
                             })
@@ -448,7 +389,7 @@ pub fn run() {
                             eprintln!("scope: global shortcut plugin failed: {e}");
                         }
                     }
-                    Err(e) => eprintln!("scope: could not register {CAPTURE_HOTKEY}: {e}"),
+                    Err(e) => eprintln!("scope: could not parse/register {MACRO_HOTKEY}: {e}"),
                 }
             }
 
@@ -461,7 +402,6 @@ pub fn run() {
             hide_macro_result_window,
             load_macros,
             save_macros,
-            simulate_macro_flow_ui,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

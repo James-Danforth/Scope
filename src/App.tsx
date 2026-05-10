@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { AiChatParams, MacroDef } from "./types";
 import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
@@ -59,6 +60,31 @@ function App() {
   const panelRef = useRef<HTMLDivElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
   useOverlayClickThrough(orbRef, panelRef, sheetRef, open, dialogOpen);
+
+  useEffect(() => {
+    let unlistenPressed: (() => void) | undefined;
+    let unlistenErr: (() => void) | undefined;
+    void listen<boolean>("scope:macro-hotkey-pressed", () => {
+      setToast("Macro: capture + Gemini…");
+      window.setTimeout(() => {
+        setToast((t) => (t === "Macro: capture + Gemini…" ? null : t));
+      }, 4000);
+    }).then((fn) => {
+      unlistenPressed = fn;
+    });
+    void listen<string>("scope:macro-flow-window-error", (e) => {
+      setToast(e.payload);
+      window.setTimeout(() => {
+        setToast((t) => (t === e.payload ? null : t));
+      }, 8000);
+    }).then((fn) => {
+      unlistenErr = fn;
+    });
+    return () => {
+      unlistenPressed?.();
+      unlistenErr?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -204,30 +230,17 @@ function App() {
             </p>
             <p>
               <strong>Macro hotkey</strong>{" "}
-              <kbd className="kbd-hint">Ctrl</kbd> + <kbd className="kbd-hint">Alt</kbd> +{" "}
-              <kbd className="kbd-hint">Shift</kbd> + <kbd className="kbd-hint">C</kbd> runs the{" "}
-              <strong>first macro</strong>: capture, prompt from name + description, then a{" "}
-              <strong>separate wide window</strong> at the top-right of your screen with the result
-              (mock AI by default; set <code>SCOPE_REAL_AI_ON_HOTKEY=1</code> in{" "}
-              <code>src-tauri/.env</code> for a real text call).
+              <kbd className="kbd-hint">Ctrl</kbd> + <kbd className="kbd-hint">Shift</kbd> +{" "}
+              <kbd className="kbd-hint">M</kbd> runs the <strong>first macro</strong>: capture primary
+              display, send guardrails + macro text + PNG to <strong>Gemini</strong> (
+              <code>GEMINI_API_KEY</code> in <code>src-tauri/.env</code>), then open the{" "}
+              <strong>wide result window</strong> at the top-right. (Uses the API — requests do not
+              appear in the gemini.google.com chat UI.)
             </p>
             <p>
               <strong>Capture</strong> alone (toolbar camera) still saves{" "}
               <code>{"capture-<timestamp>.png"}</code>; files older than one week are removed when
               Scope starts.
-            </p>
-            <p className="help-macro-preview">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => void invoke("simulate_macro_flow_ui")}
-              >
-                Preview macro result UI
-              </button>
-              <span className="sheet-muted">
-                {" "}
-                Opens the same top-right result window without taking a capture.
-              </span>
             </p>
             <p className="help-path">
               <strong>Capture folder</strong>
@@ -303,11 +316,10 @@ function App() {
               <>
                 <p className="sheet-lead">
                   The <strong>first macro in this list</strong> is used when you press{" "}
-                  <kbd className="kbd-hint">Ctrl</kbd>+<kbd className="kbd-hint">Alt</kbd>+
-                  <kbd className="kbd-hint">Shift</kbd>+<kbd className="kbd-hint">C</kbd> — capture,
-                  prompt from name + description, then a result card (mock AI unless{" "}
-                  <code>SCOPE_REAL_AI_ON_HOTKEY=1</code> in <code>src-tauri/.env</code>). Put your
-                  main macro first, then Save.
+                  <kbd className="kbd-hint">Ctrl</kbd>+<kbd className="kbd-hint">Shift</kbd>+
+                  <kbd className="kbd-hint">M</kbd> — screen capture, then Gemini with your macro text
+                  and the PNG. Put your main macro first, then Save (<code>GEMINI_API_KEY</code> in{" "}
+                  <code>src-tauri/.env</code>).
                 </p>
                 <div className="macro-list">
                   {macros.map((m) => (
