@@ -13,6 +13,9 @@ pub struct AiChatParams {
     /// When omitted, uses `AI_PROVIDER` from the environment.
     pub provider: Option<String>,
     pub messages: Vec<AiMessage>,
+    /// PNG path on disk — **Gemini only**: inlined as `image/png` on the last user turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
