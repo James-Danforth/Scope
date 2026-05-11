@@ -26,20 +26,28 @@ const SYSTEM_GUARD_READ: &str = concat!(
 const SYSTEM_GUARD_MULTISLICE: &str = concat!(
     "\n\n**Multiple screenshots** are attached in **top-to-bottom scroll order** (same window).",
     "\n• Image **slice 0** is the topmost PNG; **slice 1** is the next scroll position downward; increment through **slice N−1**.",
-    "\n• Every `anchors[]` item may include **`sliceIndex`** (0-based) — the image that contains `text` / the edit target.",
-    "\n• Every legacy `boxes[]` item must include **`sliceIndex`** when more than one image is provided (which PNG the `x,y,w,h` coordinates refer to).",
-    "\n• Prefer setting `sliceIndex` whenever the target is unambiguous so OCR and overlays use the correct slice.",
+    "\n• Treat each PNG as an independent pixel grid: legacy `boxes[]` `x,y,w,h` are measured **inside the PNG named by `sliceIndex`** (not concatenated across slices).",
+    "\n• On every `anchors[]` item, include **`sliceIndex`** (0-based) for the PNG whose visible content contains `text`. Required whenever you can tell which slice — saves an OCR scan and prevents picking the wrong duplicate.",
+    "\n• Every legacy `boxes[]` item **must** include `sliceIndex` in multi-slice replies. Omitting it defaults to **0** (the top PNG), which is almost always wrong for content lower in the scroll.",
+    "\n• Multi-slice example: ",
+    r#"{"summary":"...","anchors":[{"label":"Step 2 title","text":"Connect account","sliceIndex":1},{"label":"Footer note","text":"Privacy policy","sliceIndex":3}],"boxes":[]}"#,
 );
 
 /// Additional guardrails when the macro is in edit-suggestion mode (nametags + find/replace — execution still user-gated in the app).
 const SYSTEM_GUARD_EDIT_APPEND: &str = concat!(
-    "\n\nThis macro is configured for **edit suggestions** (future: recommendation nametags + optional Execute).",
+    "\n\nThis macro is configured for **edit suggestions** (recommendation nametags + Execute via find/replace).",
     "\nExtend anchors when proposing edits: include stable JSON fields `recommendation` (short), `find`, `replace` per anchor (literal match v1).",
+    "\n• `find` must be a literal substring **inside the editable document body** that the host app can locate by typing — pick wording that occurs exactly once on the screen so the replace targets the right span.",
+    "\n• `replace` is what the app types in its place. Keep it concise; preserve surrounding punctuation / capitalization. Empty `replace` = delete the `find` span.",
+    "\n• Skip browser / IDE / app chrome: tab strips, toolbars, menus, side panels, scrollbars, status bars, breadcrumbs, file-tree entries, notification badges, autocomplete dropdowns, browser tab titles (e.g. **Copilot**, **New Tab**, file names like `lib.rs`). Edits live inside the document area only.",
+    "\n• Only suggest an edit when there is a concrete change to make (typo, broken sentence, placeholder, obvious factual fix, requested swap). If nothing in the document body matches the Task, return an empty `anchors` array with a one-line `summary` explaining what you looked for.",
     "\nThe user must approve every non-read action in the app; never imply changes were applied automatically.",
 );
 
 const SYSTEM_GUARD_MULTISLICE_EDIT: &str = concat!(
-    "\n• In edit mode with multiple slices, **`sliceIndex` must match the image where `find` appears** (the text to edit).",
+    "\n• In edit mode with multiple slices: `sliceIndex` **must** be the PNG that visibly contains the `find` text (not a nearby slice). The app scrolls the document back to that slice before clicking, so an incorrect `sliceIndex` types into the wrong place.",
+    "\n• Multi-slice edit example: ",
+    r#"{"summary":"Two typo fixes.","anchors":[{"label":"Greeting","text":"Helo world","sliceIndex":1,"recommendation":"Typo: hello","find":"Helo world","replace":"Hello world"},{"label":"Sign-off","text":"Thnaks!","sliceIndex":3,"recommendation":"Typo: thanks","find":"Thnaks!","replace":"Thanks!"}],"boxes":[]}"#,
 );
 
 fn build_system_guard(m: &MacroDef, slice_count: Option<usize>) -> String {
@@ -71,7 +79,8 @@ fn user_lines(
     let slices_line = match slice_count {
         Some(n) if n > 1 => format!(
             "Screenshots: {n} PNGs in top-to-bottom scroll order (same foreground window). \
-Use sliceIndex 0..={last} on anchors and boxes.\n",
+Slice 0 = top PNG, slice {last} = bottom PNG. \
+Set `sliceIndex` on every anchor / box to the PNG that visibly contains it.\n",
             last = n.saturating_sub(1),
         ),
         _ => String::new(),

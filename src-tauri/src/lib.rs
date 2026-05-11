@@ -1533,6 +1533,27 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             // Parse JSON: text anchors (→ OCR boxes) and/or legacy pixel boxes; multi-slice → per-step highlights.
             match serde_json::from_str::<ModelVisionResponse>(&raw) {
                 Ok(parsed) => {
+                    // Log just the anchors so it's obvious what the model claimed vs. what the overlay
+                    // ends up showing — easiest signal for "is this a model mistake or an OCR /
+                    // scroll bug?"
+                    if parsed.anchors.is_empty() {
+                        eprintln!(
+                            "scope[ai]: 0 anchors (summary: {})",
+                            parsed.summary.trim()
+                        );
+                    } else {
+                        eprintln!(
+                            "scope[ai]: {} anchor(s) (summary: {})",
+                            parsed.anchors.len(),
+                            parsed.summary.trim()
+                        );
+                        for (i, a) in parsed.anchors.iter().enumerate() {
+                            eprintln!(
+                                "scope[ai]:   #{i} slice={} label={:?} text={:?} find={:?} → replace={:?}",
+                                a.slice_index, a.label, a.text, a.find, a.replace
+                            );
+                        }
+                    }
                     let (step_metas, overlay_steps, step_slice_indices) =
                         resolve_highlight_boxes_for_slices(&slices, &parsed);
                     let n_boxes = overlay_step_box_count(&overlay_steps);
@@ -1568,13 +1589,12 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                         edit_targets_opt,
                     )
                 }
-                Err(_) => (
-                    prompt_sent,
-                    raw,
-                    None,
-                    Some(meta.clone()),
-                    None,
-                ),
+                Err(parse_err) => {
+                    eprintln!(
+                        "scope[ai]: JSON parse failed ({parse_err}); raw response:\n{raw}"
+                    );
+                    (prompt_sent, raw, None, Some(meta.clone()), None)
+                }
             }
         } else {
             let err = capture_error.clone().unwrap_or_else(|| "capture failed".to_string());
