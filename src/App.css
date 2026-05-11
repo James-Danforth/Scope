@@ -452,6 +452,25 @@ body {
   min-height: 52px;
 }
 
+.field input[type="checkbox"] {
+  width: auto;
+  min-height: auto;
+  padding: 0;
+  margin: 2px 0 0;
+  align-self: flex-start;
+  accent-color: #3d5eff;
+}
+
+.field .macro-scroll-hint {
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 400;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(232, 234, 239, 0.45);
+  margin-top: 2px;
+}
+
 .btn-primary,
 .btn-secondary,
 .btn-danger {
@@ -559,6 +578,42 @@ body {
   height: 100%;
   display: block;
   pointer-events: none;
+}
+
+.overlay-exec-hit {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 6;
+}
+
+.overlay-exec-hit:disabled {
+  cursor: default;
+}
+
+.overlay-exec-toast {
+  position: fixed;
+  left: 8px;
+  bottom: 8px;
+  max-width: min(92vw, 320px);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  background: rgba(12, 14, 18, 0.94);
+  border: 1px solid rgba(255, 80, 80, 0.35);
+  color: rgba(255, 220, 220, 0.95);
+  pointer-events: none;
+  z-index: 10;
+}
+
+.macro-flow-edit-foot--lead {
+  margin-bottom: 10px;
 }
 
 .macro-flow-panel--window {
@@ -765,8 +820,139 @@ body {
   height: 0;
 }
 
+.macro-flow-edit-targets {
+  margin-top: 12px;
+}
+
+.macro-flow-edit-list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.macro-flow-edit-item {
+  margin-bottom: 10px;
+  padding: 10px 10px 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(180, 140, 255, 0.22);
+  background: rgba(18, 16, 28, 0.55);
+}
+
+.macro-flow-edit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 12px;
+  margin-bottom: 6px;
+}
+
+.macro-flow-edit-label {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: rgba(220, 215, 245, 0.95);
+}
+
+.macro-flow-edit-rec {
+  font-size: 11px;
+  font-style: italic;
+  color: rgba(200, 190, 235, 0.85);
+  line-height: 1.3;
+}
+
+.macro-flow-edit-ocr {
+  margin: 0 0 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: rgba(200, 205, 218, 0.78);
+}
+
+.macro-flow-edit-diff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 10px;
+}
+
+@media (max-width: 520px) {
+  .macro-flow-edit-diff {
+    grid-template-columns: 1fr;
+  }
+}
+
+.macro-flow-edit-k {
+  display: block;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(180, 185, 198, 0.5);
+  margin-bottom: 4px;
+}
+
+.macro-flow-edit-code {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(232, 236, 244, 0.9);
+  max-height: 88px;
+  overflow-y: auto;
+}
+
+.macro-flow-edit-foot {
+  margin-top: 8px;
+  font-size: 10px;
+}
+
+.macro-flow-edit-exec-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.macro-flow-exec-btn {
+  font-size: 12px;
+  padding: 6px 12px;
+}
+
+.macro-flow-exec-hint {
+  font-size: 10px;
+}
+
+.macro-flow-execute-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(200, 210, 230, 0.88);
+}
+
 .macro-flow-panel--window .macro-flow-hint {
   margin-top: 8px;
+}
+
+.macro-flow-approval {
+  margin-top: 10px;
+  padding: 10px 10px 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(12, 14, 20, 0.72);
+}
+
+.macro-flow-approval .btn-secondary {
+  margin-top: 8px;
+}
+
+.macro-flow-approval-note {
+  margin: 8px 0 0;
+  font-size: 10px;
+  line-height: 1.35;
+  word-break: break-word;
 }
 
 .macro-flow-hint {

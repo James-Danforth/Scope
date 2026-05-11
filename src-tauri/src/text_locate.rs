@@ -17,7 +17,7 @@ fn norm(s: &str) -> String {
 
 #[cfg(windows)]
 fn rect_to_box(
-    label: &str,
+    anchor: &ModelTextAnchor,
     r: windows::Foundation::Rect,
     iw: u32,
     ih: u32,
@@ -35,11 +35,15 @@ fn rect_to_box(
     let h = (h0.saturating_add(pad_y * 2))
         .clamp(1, (ih as i32).saturating_sub(y as i32)) as u32;
     Some(ModelBox {
-        label: label.to_string(),
+        label: anchor.label.clone(),
         x,
         y,
         w,
         h,
+        slice_index: 0,
+        recommendation: anchor.recommendation.clone(),
+        find: anchor.find.clone(),
+        replace: anchor.replace.clone(),
     })
 }
 
@@ -179,9 +183,7 @@ pub fn boxes_from_anchors_png(
         }
 
         if let Some((_, r)) = best {
-            if let Some(b) =
-                rect_to_box(&a.label, r, image_width, image_height, 8, 2)
-            {
+            if let Some(b) = rect_to_box(a, r, image_width, image_height, 8, 2) {
                 out.push(b);
                 continue 'anchor_loop;
             }
@@ -202,9 +204,7 @@ pub fn boxes_from_anchors_png(
                     let r = w
                         .BoundingRect()
                         .map_err(|e| format!("BoundingRect: {e:?}"))?;
-                    if let Some(b) =
-                        rect_to_box(&a.label, r, image_width, image_height, 8, 2)
-                    {
+                    if let Some(b) = rect_to_box(a, r, image_width, image_height, 8, 2) {
                         out.push(b);
                         continue 'anchor_loop;
                     }

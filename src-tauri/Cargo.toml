@@ -20,7 +20,9 @@ screenshots = "0.8.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 dotenvy = "0.15"
 base64 = "0.22"
+getrandom = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
+arboard = "3"
 windows = { version = "0.60", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -30,6 +32,7 @@ windows = { version = "0.60", features = [
     "Media_Ocr",
     "Storage_Streams",
     "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 windows-future = { version = "0.2.1", features = ["std"] }
 
