@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AiChatParams, MacroDef } from "./types";
+import type { AiChatParams, MacroDef, MacroMode } from "./types";
 import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
 
@@ -187,6 +187,8 @@ function App() {
         name: "New macro",
         description: "",
         shortcut: "",
+        mode: "read",
+        scrollCapture: false,
       },
     ]);
   };
@@ -366,6 +368,20 @@ function App() {
                         />
                       </label>
                       <label className="field">
+                        <span>Mode</span>
+                        <select
+                          value={m.mode ?? "read"}
+                          onChange={(e) =>
+                            patchMacro(m.id, { mode: e.target.value as MacroMode })
+                          }
+                        >
+                          <option value="read">Read (capture + highlight)</option>
+                          <option value="editSuggestion">
+                            Edit suggestion (find/replace on the overlay)
+                          </option>
+                        </select>
+                      </label>
+                      <label className="field">
                         <span>Hotkey</span>
                         <input
                           value={m.shortcut}
@@ -374,6 +390,19 @@ function App() {
                           autoCapitalize="off"
                           onChange={(e) => patchMacro(m.id, { shortcut: e.target.value })}
                         />
+                      </label>
+                      <label className="field macro-scroll-row">
+                        <span>Scroll capture</span>
+                        <input
+                          type="checkbox"
+                          checked={m.scrollCapture === true}
+                          onChange={(e) =>
+                            patchMacro(m.id, { scrollCapture: e.target.checked })
+                          }
+                        />
+                        <span className="sheet-muted macro-scroll-hint">
+                          Windows: capture multiple vertical slices (wheel) for long documents. Edit / read overlays use one step per slice (legacy `sliceIndex` on boxes, or anchors resolved per PNG). After capture the view rewinds to slice 0; Shift+Enter or finishing a step scrolls down one slice for the next highlights.
+                        </span>
                       </label>
                       <p className="sheet-muted macro-hint">
                         Empty hotkey = disabled. No two macros can share the same chord. Avoid{" "}

@@ -16,6 +16,9 @@ pub struct AiChatParams {
     /// PNG path on disk — **Gemini only**: inlined as `image/png` on the last user turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
+    /// Additional PNG paths (after `image_path`), same semantics — vertical slices, same order as captured.
+    #[serde(default)]
+    pub extra_image_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

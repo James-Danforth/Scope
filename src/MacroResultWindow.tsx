@@ -72,8 +72,8 @@ export function MacroResultWindow() {
               <pre className="macro-flow-reply macro-flow-reply--scroll">{data.reply}</pre>
             </div>
             <p className="macro-flow-hint sheet-muted">
-              Escape or Close hides this window. Shift+Enter (global) clears on-screen highlights; when macros support
-              multiple steps it will advance to the next highlighted step (auto-scroll wired later).
+              Escape or Close hides this window. Shift+Enter clears on-screen highlights or advances multi-step
+              overlays.
             </p>
           </div>
         </aside>

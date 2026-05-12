@@ -1,6 +1,16 @@
 mod ai;
+mod automation;
+#[cfg(windows)]
+mod find_replace_exec;
 mod macro_prompt;
+mod scroll_capture;
 mod text_locate;
+
+/// Last foreground `HWND` when a macro hotkey ran (used to refocus before find/replace execute).
+#[derive(Default)]
+pub(crate) struct MacroTargetHwnd(pub Mutex<Option<isize>>);
+
+pub use automation::{AutomationActionKind, MacroMode, WriteApprovalIssued};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,11 +28,13 @@ use windows::{
             DeleteObject, GetDIBits, GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO,
             BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD, SRCCOPY,
         },
-        UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow},
+        UI::WindowsAndMessaging::{
+            GetClientRect, GetForegroundWindow, GetWindow, GW_HWNDNEXT, SetForegroundWindow,
+        },
     },
 };
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
@@ -40,7 +52,7 @@ const OVERLAY_WIDTH: u32 = 340;
 /// Wide macro result UI lives in a separate `macro-result` webview (screen top-right).
 const MACRO_RESULT_LABEL: &str = "macro-result";
 const MACRO_RESULT_WIDTH: u32 = 640;
-const MACRO_RESULT_HEIGHT: u32 = 300;
+const MACRO_RESULT_HEIGHT: u32 = 380;
 const OVERLAY_LABEL: &str = "overlay";
 
 /// Reserved global chord: clears highlights or advances to the next overlay step when we have multiple.
@@ -55,11 +67,25 @@ fn shortcut_key_normalize(s: &str) -> String {
 }
 
 /// Multi-step overlays: Shift+Enter bumps `current`, re-emits that step's boxes; past the last step we dismiss.
+///
+/// **Per scroll slice:** `step_metas[i]` + `steps[i]` describe overlay boxes for that PNG (same index as
+/// capture order); `step_slice_indices[i]` is the **PNG slice (0-based)** those boxes live on.
+/// `viewport_slice` is the slice currently scrolled into view — updated each time we navigate.
+/// [`CaptureMeta`] maps box coords to screen pixels for that slice’s dimensions.
 #[derive(Clone)]
 struct OverlayStepSession {
-    meta: CaptureMeta,
+    step_metas: Vec<CaptureMeta>,
+    /// One per step. Same length as `step_metas` / `steps`. Index into the original capture order.
+    step_slice_indices: Vec<u32>,
     steps: Vec<Vec<ModelBox>>,
     current: usize,
+    /// Matches last `emit_overlay_boxes` (true in edit mode when any box has `find` text).
+    interactive: bool,
+    /// Which capture slice the foreground window is currently scrolled to.
+    viewport_slice: u32,
+    /// Total slices captured this run. Used for safety bounds when rewinding.
+    #[allow(dead_code)]
+    total_slices: u32,
 }
 
 #[derive(Default)]
@@ -69,6 +95,24 @@ struct OverlayNavigatorInner {
 
 #[derive(Default)]
 struct OverlayNavigator(Mutex<OverlayNavigatorInner>);
+
+/// Parse a truthy env var (`1` / `true` / `yes`, case-insensitive). Anything else (including unset
+/// and parse errors) is falsy.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes"
+        })
+        .unwrap_or(false)
+}
+
+/// `SCOPE_MOCK_RETURN=1` enables verbose dev logging for the captured AI / mock response anchors
+/// and the per-slice scroll navigation plan. Off by default to keep the dev terminal quiet.
+fn mock_return_logging_enabled() -> bool {
+    env_flag("SCOPE_MOCK_RETURN")
+}
+
 /// Fixed vertical size: room for toolbar + orb + padding (must match `tauri.conf.json` window height).
 const OVERLAY_HEIGHT: u32 = 336;
 const MARGIN_PX: i32 = 16;
@@ -122,6 +166,16 @@ pub struct ModelBox {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+    /// Which scroll-capture slice (0-based) this box belongs to when the model returns legacy `boxes`.
+    #[serde(default)]
+    pub slice_index: u32,
+    /// `editSuggestion` mode: short rationale for find/replace (nametag).
+    #[serde(default)]
+    pub recommendation: String,
+    #[serde(default)]
+    pub find: String,
+    #[serde(default)]
+    pub replace: String,
 }
 
 /// Text the model wants highlighted; we locate it with Windows OCR when possible.
@@ -131,6 +185,16 @@ pub struct ModelTextAnchor {
     pub label: String,
     /// Substring that should appear verbatim (or very close) in visible UI / OCR.
     pub text: String,
+    /// When multiple scroll-capture PNGs are attached, which image (`0` = first/top) contains this text.
+    #[serde(default)]
+    pub slice_index: u32,
+    #[serde(default)]
+    pub recommendation: String,
+    /// Literal find / replace for v1 execute (shown in result panel + overlay when present).
+    #[serde(default)]
+    pub find: String,
+    #[serde(default)]
+    pub replace: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,13 +220,229 @@ fn resolve_highlight_boxes(
             meta.image_width,
             meta.image_height,
             &parsed.anchors,
+            text_locate::BoxesFromAnchorsOpts::default(),
         ) {
-            Ok(v) if !v.is_empty() => return v,
-            Ok(_) => eprintln!("scope: OCR anchors: no matches"),
+            Ok(v) => {
+                let boxes: Vec<ModelBox> = v.into_iter().flatten().collect();
+                if !boxes.is_empty() {
+                    return boxes;
+                }
+                eprintln!("scope: OCR anchors: no matches");
+            }
             Err(e) => eprintln!("scope: OCR anchors: {e}"),
         }
     }
     parsed.boxes.clone()
+}
+
+/// Spread legacy model `boxes` with [`ModelBox::slice_index`] into one overlay step per non-empty slice.
+/// Returns the metas + boxes + the **slice index** (0-based) each step lives on.
+fn group_legacy_boxes_by_slice(
+    slices: &[(PathBuf, CaptureMeta)],
+    parsed: &ModelVisionResponse,
+) -> (Vec<CaptureMeta>, Vec<Vec<ModelBox>>, Vec<u32>) {
+    let ns = slices.len().max(1);
+    if parsed.boxes.is_empty() {
+        return (vec![], vec![], vec![]);
+    }
+    let mut buckets: Vec<Vec<ModelBox>> = vec![vec![]; ns];
+    for b in &parsed.boxes {
+        let si = (b.slice_index as usize).min(ns.saturating_sub(1));
+        let mut nb = b.clone();
+        nb.slice_index = si as u32; // Normalize so each box agrees with its bucket.
+        buckets[si].push(nb);
+    }
+    let mut step_metas = Vec::new();
+    let mut steps = Vec::new();
+    let mut indices = Vec::new();
+    for (si, bs) in buckets.into_iter().enumerate() {
+        if !bs.is_empty() {
+            let m = slices
+                .get(si)
+                .map(|(_, m)| m.clone())
+                .unwrap_or_else(|| slices[0].1.clone());
+            step_metas.push(m);
+            steps.push(bs);
+            indices.push(si as u32);
+        }
+    }
+    (step_metas, steps, indices)
+}
+
+/// Probe order for OCR: preferred [`ModelTextAnchor::slice_index`] first when in range, else top-to-bottom.
+fn anchor_probe_slice_indices(num_slices: usize, preferred_slice_index: u32) -> Vec<usize> {
+    let n = num_slices;
+    if n == 0 {
+        return vec![];
+    }
+    let p = preferred_slice_index as usize;
+    if p < n {
+        let mut o = vec![p];
+        o.extend((0..n).filter(|&i| i != p));
+        o
+    } else {
+        (0..n).collect()
+    }
+}
+
+#[cfg(windows)]
+fn assign_anchors_to_slices(
+    slices: &[(PathBuf, CaptureMeta)],
+    parsed: &ModelVisionResponse,
+) -> (Vec<CaptureMeta>, Vec<Vec<ModelBox>>, Vec<u32>) {
+    use std::collections::BTreeMap;
+
+    let mut assignments: Vec<Vec<ModelBox>> = vec![vec![]; slices.len()];
+    let mut placed = vec![false; parsed.anchors.len()];
+    if slices.is_empty() {
+        return (vec![], vec![], vec![]);
+    }
+    let last_si = slices.len() - 1;
+
+    // Phase 1 — batch by hinted slice so the OCR resolver can de-duplicate among anchors that
+    // share `text`. Without this, two anchors with text="[Replace this]" on the same slice both
+    // pick the first occurrence and we end up "replacing" one placeholder twice.
+    let mut by_hint: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (ai, anchor) in parsed.anchors.iter().enumerate() {
+        let hint = (anchor.slice_index as usize).min(last_si);
+        by_hint.entry(hint).or_default().push(ai);
+    }
+    for (si, ais) in &by_hint {
+        let (path, meta) = &slices[*si];
+        let local: Vec<ModelTextAnchor> = ais.iter().map(|i| parsed.anchors[*i].clone()).collect();
+        match crate::text_locate::boxes_from_anchors_png(
+            path,
+            meta.image_width,
+            meta.image_height,
+            &local,
+            crate::text_locate::BoxesFromAnchorsOpts::default(),
+        ) {
+            Ok(opts) => {
+                for (idx_in_local, opt) in opts.into_iter().enumerate() {
+                    if let Some(mut b) = opt {
+                        b.slice_index = *si as u32;
+                        assignments[*si].push(b);
+                        placed[ais[idx_in_local]] = true;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("scope: OCR anchors on slice {si}: {e}");
+            }
+        }
+    }
+
+    // Phase 2 — for anchors that didn't land in their hinted slice (e.g. AI got the slice
+    // wrong, or the placeholder was visually clipped at the slice edge), probe other slices.
+    // No cross-call dedup here — uncommon path, simpler to keep linear.
+    for (ai, anchor) in parsed.anchors.iter().enumerate() {
+        if placed[ai] {
+            continue;
+        }
+        let probe = anchor_probe_slice_indices(slices.len(), anchor.slice_index);
+        for si in probe {
+            let (path, meta) = &slices[si];
+            match crate::text_locate::boxes_from_anchors_png(
+                path,
+                meta.image_width,
+                meta.image_height,
+                std::slice::from_ref(anchor),
+                crate::text_locate::BoxesFromAnchorsOpts {
+                    log_misses: false,
+                },
+            ) {
+                Ok(opts) => {
+                    if let Some(Some(mut b)) = opts.into_iter().next() {
+                        b.slice_index = si as u32;
+                        assignments[si].push(b);
+                        placed[ai] = true;
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if !placed[ai] {
+            eprintln!(
+                "scope: anchor not found in any scroll slice: {:?}",
+                anchor.text
+            );
+        }
+    }
+    let mut step_metas = vec![];
+    let mut steps = vec![];
+    let mut indices = vec![];
+    for (si, bs) in assignments.into_iter().enumerate() {
+        if !bs.is_empty() {
+            step_metas.push(slices[si].1.clone());
+            steps.push(bs);
+            indices.push(si as u32);
+        }
+    }
+    (step_metas, steps, indices)
+}
+
+fn overlay_step_box_count(steps: &[Vec<ModelBox>]) -> usize {
+    steps.iter().map(|v| v.len()).sum()
+}
+
+/// Build per–scroll-slice overlay steps. Single slice uses [`resolve_highlight_boxes`]; multi-slice
+/// assigns anchors top→bottom across PNGs or groups legacy boxes by `slice_index`.
+///
+/// Returns `(per-step capture metas, per-step boxes, per-step slice indices)`. All three are
+/// the same length; slice indices are 0-based into the original capture order.
+fn resolve_highlight_boxes_for_slices(
+    slices: &[(PathBuf, CaptureMeta)],
+    parsed: &ModelVisionResponse,
+) -> (Vec<CaptureMeta>, Vec<Vec<ModelBox>>, Vec<u32>) {
+    if slices.is_empty() {
+        return (vec![], vec![], vec![]);
+    }
+    if slices.len() == 1 {
+        let mut boxes = resolve_highlight_boxes(&slices[0].0, &slices[0].1, parsed);
+        for b in &mut boxes {
+            b.slice_index = 0;
+        }
+        return (vec![slices[0].1.clone()], vec![boxes], vec![0]);
+    }
+    #[cfg(windows)]
+    {
+        // Prefer **anchors → OCR**: produces a tight box that hugs the actual on-screen text. Same
+        // priority as the single-slice path; legacy pixel boxes are only used if anchors miss or are
+        // absent.
+        if !parsed.anchors.is_empty() {
+            let (m, s, idx) = assign_anchors_to_slices(slices, parsed);
+            if !s.is_empty() {
+                return (m, s, idx);
+            }
+        }
+        if !parsed.boxes.is_empty() {
+            let (m, s, idx) = group_legacy_boxes_by_slice(slices, parsed);
+            if !s.is_empty() {
+                return (m, s, idx);
+            }
+        }
+        let mut boxes = resolve_highlight_boxes(&slices[0].0, &slices[0].1, parsed);
+        for b in &mut boxes {
+            b.slice_index = 0;
+        }
+        return (vec![slices[0].1.clone()], vec![boxes], vec![0]);
+    }
+    #[cfg(not(windows))]
+    {
+        // No Windows OCR: fall back to legacy boxes (with `sliceIndex`) or slice-0 only.
+        if !parsed.boxes.is_empty() {
+            let (m, s, idx) = group_legacy_boxes_by_slice(slices, parsed);
+            if !s.is_empty() {
+                return (m, s, idx);
+            }
+        }
+        let mut boxes = resolve_highlight_boxes(&slices[0].0, &slices[0].1, parsed);
+        for b in &mut boxes {
+            b.slice_index = 0;
+        }
+        (vec![slices[0].1.clone()], vec![boxes], vec![0])
+    }
 }
 
 /// Path string for Help UI: Windows `%LOCALAPPDATA%\…`, elsewhere `~/…` when under `$HOME`.
@@ -234,14 +514,21 @@ fn hwnd_client_rect_on_screen(hwnd: HWND) -> Result<(i32, i32, u32, u32), String
     }
 }
 
+/// Synchronous BitBlt of `(left, top, width, height)` into a top-down RGBA buffer (PNG-ready
+/// without the PNG round-trip). Exposed so the scroll-capture loop can pipeline encoding off the
+/// hot path while still using the same GDI code that powers single-shot captures.
 #[cfg(windows)]
-fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u32) -> Result<(PathBuf, CaptureMeta), String> {
+pub(crate) fn capture_rect_to_rgba(
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("capture rect is empty".to_string());
     }
 
     unsafe {
-        // Screen DC for the target window area.
         let hdc_screen: HDC = GetWindowDC(None);
         if hdc_screen.0.is_null() {
             return Err("GetWindowDC failed".to_string());
@@ -273,7 +560,6 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             SRCCOPY,
         );
 
-        // Restore selection ASAP
         let _ = SelectObject(hdc_mem, old);
 
         if ok.is_err() {
@@ -283,12 +569,10 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             return Err("BitBlt failed".to_string());
         }
 
-        // Prepare BITMAPINFO for 32bpp BGRA
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width as i32,
-                // Negative height => top-down DIB (no vertical flip)
                 biHeight: -(height as i32),
                 biPlanes: 1,
                 biBitCount: 32,
@@ -318,7 +602,6 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             DIB_RGB_COLORS,
         );
 
-        // Cleanup GDI objects/DCs
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
@@ -327,7 +610,7 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             return Err("GetDIBits failed".to_string());
         }
 
-        // Convert BGRA -> RGBA in place
+        // Convert BGRA -> RGBA in place.
         for px in buf.chunks_exact_mut(4) {
             let b = px[0];
             let r = px[2];
@@ -336,28 +619,38 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             px[3] = 255;
         }
 
-        let dir = captures_dir(app)?;
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_millis();
-        let path = dir.join(format!("capture-active-{ms}.png"));
-
-        let img = image::RgbaImage::from_raw(width, height, buf)
-            .ok_or_else(|| "failed to build RGBA image".to_string())?;
-        img.save(&path).map_err(|e| e.to_string())?;
-
-        let meta = CaptureMeta {
-            left,
-            top,
-            width,
-            height,
-            image_width: width,
-            image_height: height,
-        };
-        Ok((path, meta))
+        Ok(buf)
     }
+}
+
+/// Unique on-disk path for a capture PNG (microsecond-precision so back-to-back captures don't collide).
+#[cfg(windows)]
+pub(crate) fn next_capture_png_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = captures_dir(app)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_micros();
+    Ok(dir.join(format!("capture-active-{us}.png")))
+}
+
+#[cfg(windows)]
+fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u32) -> Result<(PathBuf, CaptureMeta), String> {
+    let buf = capture_rect_to_rgba(left, top, width, height)?;
+    let path = next_capture_png_path(app)?;
+    let img = image::RgbaImage::from_raw(width, height, buf)
+        .ok_or_else(|| "failed to build RGBA image".to_string())?;
+    img.save(&path).map_err(|e| e.to_string())?;
+    let meta = CaptureMeta {
+        left,
+        top,
+        width,
+        height,
+        image_width: width,
+        image_height: height,
+    };
+    Ok((path, meta))
 }
 
 #[cfg(windows)]
@@ -426,6 +719,12 @@ pub struct MacroDef {
     /// Global hotkey for this macro, e.g. `ctrl+shift+m` (same format as Tauri global-shortcut). Empty = none.
     #[serde(default)]
     pub shortcut: String,
+    /// `read` = capture + overlay only. `editSuggestion` = future find/replace + execute (all writes gated by approval tokens).
+    #[serde(default)]
+    pub mode: MacroMode,
+    /// Windows: wheel-scroll the foreground window and capture multiple vertical slices (PNG) for long documents.
+    #[serde(default)]
+    pub scroll_capture: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -440,6 +739,8 @@ fn default_macros() -> Vec<MacroDef> {
         trigger: String::new(),
         description: "Capture the screen and ask the model to improve tone and clarity.".into(),
         shortcut: "ctrl+shift+m".into(),
+        mode: MacroMode::Read,
+        scroll_capture: false,
     }]
 }
 
@@ -537,6 +838,8 @@ fn sync_macro_shortcuts(app: &AppHandle) -> Result<(), String> {
         let id = m.id.clone();
         gs.on_shortcut(chord.as_str(), move |app, _, ev| {
             if ev.state == ShortcutState::Pressed {
+                #[cfg(windows)]
+                resolve_and_save_macro_target_hwnd(&app);
                 let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
                 run_macro_hotkey_flow(app, id.clone());
             }
@@ -566,6 +869,8 @@ fn apply_macro_hotkeys(app: tauri::AppHandle, macros: Vec<MacroDef>) -> Result<(
         let id = m.id.clone();
         gs.on_shortcut(chord.as_str(), move |app, _, ev| {
             if ev.state == ShortcutState::Pressed {
+                #[cfg(windows)]
+                resolve_and_save_macro_target_hwnd(&app);
                 let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
                 run_macro_hotkey_flow(app, id.clone());
             }
@@ -577,6 +882,17 @@ fn apply_macro_hotkeys(app: tauri::AppHandle, macros: Vec<MacroDef>) -> Result<(
     Ok(())
 }
 
+/// One model anchor with optional edit metadata (macro result panel; execute later).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditTargetSummary {
+    pub label: String,
+    pub anchor_text: String,
+    pub recommendation: String,
+    pub find: String,
+    pub replace: String,
+}
+
 /// Payload for `scope:macro-flow-result` — UI shows macro name, prompt, and model reply.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -586,6 +902,10 @@ pub struct MacroFlowResult {
     pub reply: String,
     pub capture_ok: bool,
     pub capture_error: Option<String>,
+    pub macro_mode: MacroMode,
+    /// Present for `editSuggestion` when model JSON parsed; preview of find/replace before execute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_targets: Option<Vec<EditTargetSummary>>,
 }
 
 fn place_macro_result_top_right(win: &WebviewWindow) -> tauri::Result<()> {
@@ -645,7 +965,11 @@ fn show_macro_result_window(app: &AppHandle, payload: MacroFlowResult) -> Result
 
 /// Returns `(window, just_created)`. On first creation, waits for WebView2 + React `listen` to attach
 /// (StrictMode unmount/remount can drop the first listener; macro-result uses a similar delay).
-fn show_overlay_window(app: &AppHandle, meta: &CaptureMeta) -> Result<(WebviewWindow, bool), String> {
+fn show_overlay_window(
+    app: &AppHandle,
+    meta: &CaptureMeta,
+    interactive: bool,
+) -> Result<(WebviewWindow, bool), String> {
     let label = OVERLAY_LABEL;
     let (window, just_created) = if let Some(w) = app.get_webview_window(label) {
         (w, false)
@@ -674,7 +998,7 @@ fn show_overlay_window(app: &AppHandle, meta: &CaptureMeta) -> Result<(WebviewWi
         .set_size(PhysicalSize::new(meta.width, meta.height))
         .map_err(|e| e.to_string())?;
     window
-        .set_ignore_cursor_events(true)
+        .set_ignore_cursor_events(!interactive)
         .map_err(|e| e.to_string())?;
 
     if just_created {
@@ -686,19 +1010,57 @@ fn show_overlay_window(app: &AppHandle, meta: &CaptureMeta) -> Result<(WebviewWi
     Ok((window, just_created))
 }
 
-fn emit_overlay_boxes(app: &AppHandle, meta: &CaptureMeta, boxes: &[ModelBox]) -> Result<(), String> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    #[derive(Clone)]
-    struct OverlayPayload<'a> {
-        image_width: u32,
-        image_height: u32,
-        boxes: &'a [ModelBox],
-    }
-    let payload = OverlayPayload {
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct OverlayBoxEmit {
+    id: u32,
+    label: String,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    recommendation: String,
+    find: String,
+    replace: String,
+    can_execute: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct OverlayBoxesPayload {
+    image_width: u32,
+    image_height: u32,
+    interactive: bool,
+    boxes: Vec<OverlayBoxEmit>,
+}
+
+fn emit_overlay_boxes(
+    app: &AppHandle,
+    meta: &CaptureMeta,
+    boxes: &[ModelBox],
+    interactive: bool,
+) -> Result<(), String> {
+    let out: Vec<OverlayBoxEmit> = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| OverlayBoxEmit {
+            id: i as u32,
+            label: b.label.clone(),
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            recommendation: b.recommendation.clone(),
+            find: b.find.clone(),
+            replace: b.replace.clone(),
+            can_execute: interactive && !b.find.trim().is_empty(),
+        })
+        .collect();
+    let payload = OverlayBoxesPayload {
         image_width: meta.image_width,
         image_height: meta.image_height,
-        boxes,
+        interactive,
+        boxes: out,
     };
     app.emit_to(OVERLAY_LABEL, "scope:overlay-boxes", payload)
         .map_err(|e| e.to_string())
@@ -708,19 +1070,39 @@ fn overlay_dismiss_impl(app: &AppHandle) {
     let mut meta_opt = None;
     if let Some(nav) = app.try_state::<OverlayNavigator>() {
         if let Ok(mut g) = nav.0.lock() {
-            meta_opt = g.session.as_ref().map(|s| s.meta.clone());
+            meta_opt = g
+                .session
+                .as_ref()
+                .and_then(|s| s.step_metas.first().cloned());
             g.session = None;
         }
     }
     if let Some(ref m) = meta_opt {
-        let _ = emit_overlay_boxes(app, m, &[]);
+        let _ = emit_overlay_boxes(app, m, &[], false);
     }
     if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
         let _ = w.hide();
     }
 }
 
-fn overlay_begin_session(app: &AppHandle, meta: &CaptureMeta, steps: Vec<Vec<ModelBox>>) {
+fn overlay_begin_session(
+    app: &AppHandle,
+    step_metas: Vec<CaptureMeta>,
+    step_slice_indices: Vec<u32>,
+    steps: Vec<Vec<ModelBox>>,
+    interactive: bool,
+    total_slices: u32,
+    viewport_slice: u32,
+) {
+    if step_metas.len() != steps.len()
+        || step_slice_indices.len() != steps.len()
+        || step_metas.is_empty()
+    {
+        eprintln!(
+            "scope: overlay_begin_session: empty or mismatched step_metas / steps / slice indices"
+        );
+        return;
+    }
     let Some(nav) = app.try_state::<OverlayNavigator>() else {
         return;
     };
@@ -728,15 +1110,79 @@ fn overlay_begin_session(app: &AppHandle, meta: &CaptureMeta, steps: Vec<Vec<Mod
         return;
     };
     g.session = Some(OverlayStepSession {
-        meta: meta.clone(),
+        step_metas,
+        step_slice_indices,
         steps,
         current: 0,
+        interactive,
+        viewport_slice,
+        total_slices,
     });
 }
 
+/// Slice-stride wheel deltas to get from `current_slice` to `target_slice`. When the target is
+/// **above** the current viewport, rewind to (just above) slice 0 first — document clamps at the
+/// top, so over-rewinding is safe and reliable — and then scroll down to `target_slice`. Going from
+/// above also avoids any short / partial last-slice landing trap.
+fn slice_navigation_plan(current_slice: u32, target_slice: u32) -> (usize, usize) {
+    if target_slice == current_slice {
+        return (0, 0);
+    }
+    if target_slice > current_slice {
+        return (0, (target_slice - current_slice) as usize);
+    }
+    // target < current: rewind to top (one extra stride for safety), then scroll down to target.
+    (
+        (current_slice as usize).saturating_add(1),
+        target_slice as usize,
+    )
+}
+
+/// Scroll the foreground window so the viewport lands on `target_slice`. Returns the new viewport
+/// slice on success. See [`slice_navigation_plan`] for the math.
+#[cfg(windows)]
+fn scroll_to_target_slice(
+    app: &AppHandle,
+    current_slice: u32,
+    target_slice: u32,
+) -> Result<u32, String> {
+    let (up, down) = slice_navigation_plan(current_slice, target_slice);
+    if mock_return_logging_enabled() {
+        eprintln!(
+            "scope[nav]: viewport={current_slice} → target={target_slice} plan=up({up}) + down({down})"
+        );
+    }
+    if up > 0 {
+        scroll_capture::scroll_n_slices_up_like_capture(app, up)?;
+    }
+    if down > 0 {
+        scroll_capture::scroll_n_slices_down_like_capture(app, down)?;
+    }
+    Ok(target_slice)
+}
+
+#[cfg(not(windows))]
+fn scroll_to_target_slice(
+    _app: &AppHandle,
+    _current_slice: u32,
+    target_slice: u32,
+) -> Result<u32, String> {
+    Ok(target_slice)
+}
+
 /// Global **Shift+Enter**: next overlay step, or dismiss if there is none / past the last step.
+/// Scrolls the foreground window so the viewport matches the next step's slice.
 fn overlay_shift_enter(app: &AppHandle) {
-    let next_boxes: Option<(CaptureMeta, Vec<ModelBox>)> = {
+    /// What we need to drive the wheel + redraw outside the navigator lock.
+    struct Advance {
+        meta: CaptureMeta,
+        boxes: Vec<ModelBox>,
+        interactive: bool,
+        current_viewport: u32,
+        target_slice: u32,
+    }
+
+    let advance: Option<Advance> = {
         let Some(nav) = app.try_state::<OverlayNavigator>() else {
             overlay_dismiss_impl(app);
             return;
@@ -749,29 +1195,186 @@ fn overlay_shift_enter(app: &AppHandle) {
             overlay_dismiss_impl(app);
             return;
         };
+        let interactive = sess.interactive;
         sess.current += 1;
         if sess.current >= sess.steps.len() {
             g.session = None;
             None
         } else {
-            let meta = sess.meta.clone();
-            let boxes = sess.steps[sess.current].clone();
-            Some((meta, boxes))
+            Some(Advance {
+                meta: sess.step_metas[sess.current].clone(),
+                boxes: sess.steps[sess.current].clone(),
+                interactive,
+                current_viewport: sess.viewport_slice,
+                target_slice: sess.step_slice_indices[sess.current],
+            })
         }
     };
 
-    match next_boxes {
-        None => overlay_dismiss_impl(app),
-        Some((meta, boxes)) => {
-            if let Err(e) = show_overlay_window(app, &meta) {
-                eprintln!("scope: overlay step window: {e}");
+    let Some(a) = advance else {
+        overlay_dismiss_impl(app);
+        return;
+    };
+
+    if mock_return_logging_enabled() {
+        eprintln!(
+            "scope[nav]: shift_enter → next step on slice {} (viewport was {})",
+            a.target_slice, a.current_viewport
+        );
+    }
+
+    // Drive the wheel **without** holding the navigator lock — scroll math can take hundreds of ms.
+    let new_viewport = match scroll_to_target_slice(app, a.current_viewport, a.target_slice) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("scope: overlay scroll to next slice: {e}");
+            a.target_slice
+        }
+    };
+
+    // Commit the new viewport position so subsequent Shift+Enter math is correct.
+    if let Some(nav) = app.try_state::<OverlayNavigator>() {
+        if let Ok(mut g) = nav.0.lock() {
+            if let Some(sess) = g.session.as_mut() {
+                sess.viewport_slice = new_viewport;
             }
-            if let Err(e) = emit_overlay_boxes(app, &meta, &boxes) {
-                eprintln!("scope: overlay step emit: {e}");
+        }
+    }
+
+    if let Err(e) = show_overlay_window(app, &a.meta, a.interactive) {
+        eprintln!("scope: overlay step window: {e}");
+    }
+    if let Err(e) = emit_overlay_boxes(app, &a.meta, &a.boxes, a.interactive) {
+        eprintln!("scope: overlay step emit: {e}");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = emit_overlay_boxes(app, &a.meta, &a.boxes, a.interactive);
+}
+
+/// After execute finishes: remove the completed highlight from the session, re-emit remaining boxes,
+/// show + refocus the document. When the current step has no boxes left, run [`overlay_shift_enter`]
+/// (next scroll slice / step, or dismiss — same as global Shift+Enter).
+#[cfg(windows)]
+fn post_edit_execute_overlay_ui(app: &AppHandle, hwnd_raw: isize, box_id: u32, ok: bool) {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
+
+    let hwnd = HWND(hwnd_raw as *mut _);
+
+    let show_overlay = || {
+        if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+            let _ = overlay.show();
+        }
+    };
+
+    let refocus_doc = || unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    };
+
+    if !ok {
+        show_overlay();
+        refocus_doc();
+        return;
+    }
+
+    let removed = {
+        let Some(nav) = app.try_state::<OverlayNavigator>() else {
+            show_overlay();
+            refocus_doc();
+            return;
+        };
+        let Ok(mut g) = nav.0.lock() else {
+            show_overlay();
+            refocus_doc();
+            return;
+        };
+        let Some(sess) = g.session.as_mut() else {
+            drop(g);
+            show_overlay();
+            refocus_doc();
+            return;
+        };
+        if sess.current >= sess.steps.len() {
+            drop(g);
+            show_overlay();
+            refocus_doc();
+            return;
+        }
+        let step = &mut sess.steps[sess.current];
+        let bi = box_id as usize;
+        if bi >= step.len() {
+            drop(g);
+            show_overlay();
+            refocus_doc();
+            return;
+        }
+        step.remove(bi);
+        let step_empty = step.is_empty();
+        let meta = sess.step_metas[sess.current].clone();
+        let remaining = step.clone();
+        let interactive = sess.interactive;
+        drop(g);
+        Some((step_empty, meta, remaining, interactive))
+    };
+
+    let Some((step_empty, meta, remaining, interactive)) = removed else {
+        return;
+    };
+
+    if step_empty {
+        overlay_shift_enter(app);
+        refocus_doc();
+        return;
+    }
+
+    if let Err(e) = emit_overlay_boxes(app, &meta, &remaining, interactive) {
+        eprintln!("scope: post-edit re-emit: {e}");
+    }
+    show_overlay();
+    refocus_doc();
+}
+
+/// True if `hwnd` is our Scope toolbars / overlay / macro-result webview — not the document under test.
+#[cfg(windows)]
+fn hwnd_is_scope_chrome(app: &AppHandle, hwnd: HWND) -> bool {
+    let hwnd_p = hwnd.0 as isize;
+    for label in ["main", MACRO_RESULT_LABEL, OVERLAY_LABEL] {
+        if let Some(w) = app.get_webview_window(label) {
+            if let Ok(h) = w.hwnd() {
+                // Tauri may pull a different `windows` crate version — compare raw pointer bits.
+                if h.0 as isize == hwnd_p {
+                    return true;
+                }
             }
-            std::thread::sleep(Duration::from_millis(80));
-            let _ = emit_overlay_boxes(app, &meta, &boxes);
-            // Hook: foreground scroll / capture refresh for subsequent steps goes here.
+        }
+    }
+    false
+}
+
+/// Prefer the window the user was **working in** before the hotkey. After the chord, focus may sit
+/// on a Scope window; walk Z-order (`GW_HWNDNEXT`) until we leave Scope.
+#[cfg(windows)]
+fn resolve_and_save_macro_target_hwnd(app: &AppHandle) {
+    unsafe {
+        let mut cand = GetForegroundWindow();
+        if cand.0.is_null() {
+            return;
+        }
+        for _ in 0..40 {
+            if !hwnd_is_scope_chrome(app, cand) {
+                if let Some(t) = app.try_state::<MacroTargetHwnd>() {
+                    if let Ok(mut g) = t.0.lock() {
+                        *g = Some(cand.0 as isize);
+                    }
+                }
+                return;
+            }
+            let Ok(next) = GetWindow(cand, GW_HWNDNEXT) else {
+                break;
+            };
+            if next.0.is_null() || next.0 == cand.0 {
+                break;
+            }
+            cand = next;
         }
     }
 }
@@ -786,62 +1389,225 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 reply: format!("Macro `{macro_id}` was not found. Save macros again from the menu."),
                 capture_ok: false,
                 capture_error: None,
+                macro_mode: MacroMode::Read,
+                edit_targets: None,
             };
             let _ = show_macro_result_window(&app, payload);
             return;
         };
 
-        // v1: active-window capture + overlay alignment.
-        let (capture, capture_error) = match capture_active_window_impl(&app) {
-            Ok(v) => (Some(v), None),
+        // Safety ceiling only: scroll capture stops when the view stops changing (or EOF). Increase if needed for very long docs.
+        let max_slices = std::env::var("SCOPE_SCROLL_MAX_SLICES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(80)
+            .clamp(1, 200);
+
+        #[cfg(windows)]
+        let use_scroll_capture = m.scroll_capture;
+        #[cfg(not(windows))]
+        let use_scroll_capture = false;
+
+        let slices_result: Result<Vec<(PathBuf, CaptureMeta)>, String> = if use_scroll_capture {
+            scroll_capture::capture_scroll_slices(&app, max_slices)
+        } else {
+            capture_active_window_impl(&app).map(|t| vec![t])
+        };
+
+        let (slices_opt, capture_error) = match slices_result {
+            Ok(v) if !v.is_empty() => (Some(v), None),
+            Ok(_) => (None, Some("Capture returned no slices.".into())),
             Err(e) => (None, Some(e)),
         };
 
-        let capture_ok = capture.is_some();
+        let capture_ok = slices_opt.is_some();
 
-        let (prompt_sent, reply, boxes_opt, meta_opt) = if let Some((path, meta)) = capture {
+        let (prompt_sent, reply, overlay_bundle_opt, _meta_opt, edit_targets_opt) = if let Some(ref slices) = slices_opt
+        {
+            let slice_count = slices.len();
+            let (path, meta) = &slices[0];
+            let extra_image_paths: Vec<String> = slices[1..]
+                .iter()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .collect();
             let image_path = Some(path.to_string_lossy().into_owned());
             let prompt_sent = macro_prompt::full_prompt_for_log(
                 &m,
                 Some((meta.image_width, meta.image_height)),
+                Some(slice_count),
             );
-            let use_mock_boxes = std::env::var("SCOPE_MOCK_BOXES")
-                .map(|v| {
-                    let v = v.to_ascii_lowercase();
-                    v == "1" || v == "true" || v == "yes"
-                })
-                .unwrap_or(false);
+            let use_mock_boxes = env_flag("SCOPE_MOCK_BOXES");
 
             let raw = if use_mock_boxes {
-                serde_json::to_string(&ModelVisionResponse {
-                    summary: "Mock highlights (no API call). OCR path: set anchors; pixel boxes are legacy fallback.".into(),
-                    anchors: vec![],
-                    boxes: vec![
-                        ModelBox {
-                            label: "Top-left".into(),
-                            x: 24,
-                            y: 24,
-                            w: meta.image_width.saturating_div(3).max(80),
-                            h: meta.image_height.saturating_div(4).max(60),
-                        },
-                        ModelBox {
-                            label: "Bottom".into(),
-                            x: 24,
-                            y: meta.image_height.saturating_sub(meta.image_height / 4).max(0),
-                            w: meta.image_width.saturating_sub(48).max(120),
-                            h: (meta.image_height / 5).max(40),
-                        },
-                    ],
-                })
-                .unwrap_or_else(|_| "{\"summary\":\"Mock highlights\",\"anchors\":[],\"boxes\":[]}".into())
+                if m.mode == MacroMode::EditSuggestion {
+                    (if slice_count == 1 {
+                        serde_json::to_string(&ModelVisionResponse {
+                            summary: "Mock edit — two suggestions on one slice (SCOPE_MOCK_BOXES).".into(),
+                            anchors: vec![
+                                ModelTextAnchor {
+                                    label: "Test placeholder".into(),
+                                    text: "[Replace this]".into(),
+                                    slice_index: 0,
+                                    recommendation: "Testing find/replace execute.".into(),
+                                    find: "[Replace this]".into(),
+                                    replace: "Line two".into(),
+                                },
+                                ModelTextAnchor {
+                                    label: "Test placeholder 2".into(),
+                                    text: "[Replace this 2]".into(),
+                                    slice_index: 0,
+                                    recommendation: "Second test find/replace.".into(),
+                                    find: "[Replace this 2]".into(),
+                                    replace: "Line six".into(),
+                                },
+                            ],
+                            boxes: vec![
+                                ModelBox {
+                                    label: "Test placeholder".into(),
+                                    x: 24,
+                                    y: 24,
+                                    w: meta.image_width.saturating_div(3).max(80),
+                                    h: meta.image_height.saturating_div(4).max(60),
+                                    slice_index: 0,
+                                    recommendation: "Testing find/replace execute.".into(),
+                                    find: "[Replace this]".into(),
+                                    replace: "Line two".into(),
+                                },
+                                ModelBox {
+                                    label: "Test placeholder 2".into(),
+                                    x: 24,
+                                    y: meta.image_height.saturating_sub(meta.image_height / 4).max(0),
+                                    w: meta.image_width.saturating_sub(48).max(120),
+                                    h: (meta.image_height / 5).max(40),
+                                    slice_index: 0,
+                                    recommendation: "Second test find/replace.".into(),
+                                    find: "[Replace this 2]".into(),
+                                    replace: "Line six".into(),
+                                },
+                            ],
+                        })
+                    } else {
+                        // Test placement (0-indexed slice numbering):
+                        //   • `[Replace this]`   → slice 1
+                        //   • `[Replace this 2]` → slice 1
+                        //   • `[Replace this 3]` → slice 3 (needs ≥4 slices)
+                        // Anchors → Windows OCR resolves each `text` on the indicated PNG and draws a
+                        // **tight box** around the actual word — same as the single-slice mock so
+                        // highlights hug the text instead of sitting at arbitrary pixel offsets.
+                        // Legacy `boxes` here are only a fallback (e.g., OCR misses or non-Windows).
+                        let mut anchors = Vec::new();
+                        let mut fallback_boxes = Vec::new();
+                        if slice_count >= 2 {
+                            anchors.push(ModelTextAnchor {
+                                label: "Test placeholder".into(),
+                                text: "[Replace this]".into(),
+                                slice_index: 1,
+                                recommendation: "Slice 1, first edit.".into(),
+                                find: "[Replace this]".into(),
+                                replace: "Line two".into(),
+                            });
+                            anchors.push(ModelTextAnchor {
+                                label: "Test placeholder 2".into(),
+                                text: "[Replace this 2]".into(),
+                                slice_index: 1,
+                                recommendation: "Slice 1, second edit.".into(),
+                                find: "[Replace this 2]".into(),
+                                replace: "Line six".into(),
+                            });
+                            fallback_boxes.push(ModelBox {
+                                label: "Test placeholder".into(),
+                                x: 24,
+                                y: 24,
+                                w: meta.image_width.saturating_div(3).max(80),
+                                h: meta.image_height.saturating_div(4).max(60),
+                                slice_index: 1,
+                                recommendation: "Slice 1, first edit.".into(),
+                                find: "[Replace this]".into(),
+                                replace: "Line two".into(),
+                            });
+                            fallback_boxes.push(ModelBox {
+                                label: "Test placeholder 2".into(),
+                                x: 24,
+                                y: meta.image_height.saturating_sub(meta.image_height / 4).max(0),
+                                w: meta.image_width.saturating_sub(48).max(120),
+                                h: (meta.image_height / 5).max(40),
+                                slice_index: 1,
+                                recommendation: "Slice 1, second edit.".into(),
+                                find: "[Replace this 2]".into(),
+                                replace: "Line six".into(),
+                            });
+                        }
+                        if slice_count >= 4 {
+                            anchors.push(ModelTextAnchor {
+                                label: "Test placeholder 3".into(),
+                                text: "[Replace this 3]".into(),
+                                slice_index: 3,
+                                recommendation: "Slice 3 (skip over slice 2) test.".into(),
+                                find: "[Replace this 3]".into(),
+                                replace: "bottom".into(),
+                            });
+                            fallback_boxes.push(ModelBox {
+                                label: "Test placeholder 3".into(),
+                                x: 24,
+                                y: meta.image_height.saturating_sub(meta.image_height / 5).max(0),
+                                w: meta.image_width.saturating_sub(48).max(120),
+                                h: (meta.image_height / 6).max(36),
+                                slice_index: 3,
+                                recommendation: "Slice 3 (skip over slice 2) test.".into(),
+                                find: "[Replace this 3]".into(),
+                                replace: "bottom".into(),
+                            });
+                        }
+                        serde_json::to_string(&ModelVisionResponse {
+                            summary: format!(
+                                "Mock edit — {slice_count} capture slice(s); two edits on slice 1, third on slice 3 (SCOPE_MOCK_BOXES)."
+                            ),
+                            anchors,
+                            boxes: fallback_boxes,
+                        })
+                    })
+                    .unwrap_or_else(|_| "{\"summary\":\"mock\"}".into())
+                } else {
+                    serde_json::to_string(&ModelVisionResponse {
+                        summary: "Mock highlights (no API call). OCR path: set anchors; pixel boxes are legacy fallback.".into(),
+                        anchors: vec![],
+                        boxes: vec![
+                            ModelBox {
+                                label: "Top-left".into(),
+                                x: 24,
+                                y: 24,
+                                w: meta.image_width.saturating_div(3).max(80),
+                                h: meta.image_height.saturating_div(4).max(60),
+                                slice_index: 0,
+                                recommendation: String::new(),
+                                find: String::new(),
+                                replace: String::new(),
+                            },
+                            ModelBox {
+                                label: "Bottom".into(),
+                                x: 24,
+                                y: meta.image_height.saturating_sub(meta.image_height / 4).max(0),
+                                w: meta.image_width.saturating_sub(48).max(120),
+                                h: (meta.image_height / 5).max(40),
+                                slice_index: 0,
+                                recommendation: String::new(),
+                                find: String::new(),
+                                replace: String::new(),
+                            },
+                        ],
+                    })
+                    .unwrap_or_else(|_| "{\"summary\":\"Mock highlights\",\"anchors\":[],\"boxes\":[]}".into())
+                }
             } else {
                 let params = AiChatParams {
                     provider: Some("gemini".into()),
                     messages: macro_prompt::build_macro_flow_messages(
                         &m,
                         Some((meta.image_width, meta.image_height)),
+                        Some(slice_count),
                     ),
                     image_path,
+                    extra_image_paths,
                 };
                 match ai::chat(params) {
                     Ok(text) => text,
@@ -849,22 +1615,85 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 }
             };
 
-            // Parse JSON: text anchors (→ OCR boxes) and/or legacy pixel boxes.
+            // Parse JSON: text anchors (→ OCR boxes) and/or legacy pixel boxes; multi-slice → per-step highlights.
             match serde_json::from_str::<ModelVisionResponse>(&raw) {
                 Ok(parsed) => {
-                    let boxes = resolve_highlight_boxes(&path, &meta, &parsed);
+                    // Log just the anchors so it's obvious what the model claimed vs. what the overlay
+                    // ends up showing — easiest signal for "is this a model mistake or an OCR /
+                    // scroll bug?" Gated on `SCOPE_MOCK_RETURN` so the dev terminal stays quiet by default.
+                    if mock_return_logging_enabled() {
+                        if parsed.anchors.is_empty() {
+                            eprintln!(
+                                "scope[ai]: 0 anchors (summary: {})",
+                                parsed.summary.trim()
+                            );
+                        } else {
+                            eprintln!(
+                                "scope[ai]: {} anchor(s) (summary: {})",
+                                parsed.anchors.len(),
+                                parsed.summary.trim()
+                            );
+                            for (i, a) in parsed.anchors.iter().enumerate() {
+                                eprintln!(
+                                    "scope[ai]:   #{i} slice={} label={:?} text={:?} find={:?} → replace={:?}",
+                                    a.slice_index, a.label, a.text, a.find, a.replace
+                                );
+                            }
+                        }
+                    }
+                    let (step_metas, overlay_steps, step_slice_indices) =
+                        resolve_highlight_boxes_for_slices(&slices, &parsed);
+                    let n_boxes = overlay_step_box_count(&overlay_steps);
                     let reply = if parsed.summary.trim().is_empty() {
-                        format!("{} highlight(s).", boxes.len())
+                        format!("{n_boxes} highlight(s).")
                     } else {
-                        parsed.summary
+                        parsed.summary.clone()
                     };
-                    (prompt_sent, reply, Some(boxes), Some(meta))
+                    let meta_first = step_metas.first().cloned();
+                    let edit_targets_opt =
+                        if m.mode == MacroMode::EditSuggestion {
+                            Some(
+                                parsed
+                                    .anchors
+                                    .iter()
+                                    .map(|a| EditTargetSummary {
+                                        label: a.label.clone(),
+                                        anchor_text: a.text.clone(),
+                                        recommendation: a.recommendation.clone(),
+                                        find: a.find.clone(),
+                                        replace: a.replace.clone(),
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                    (
+                        prompt_sent,
+                        reply,
+                        Some((step_metas, overlay_steps, step_slice_indices)),
+                        meta_first.or_else(|| Some(meta.clone())),
+                        edit_targets_opt,
+                    )
                 }
-                Err(_) => (prompt_sent, raw, None, Some(meta)),
+                Err(parse_err) => {
+                    if mock_return_logging_enabled() {
+                        eprintln!(
+                            "scope[ai]: JSON parse failed ({parse_err}); raw response:\n{raw}"
+                        );
+                    }
+                    (prompt_sent, raw, None, Some(meta.clone()), None)
+                }
             }
         } else {
             let err = capture_error.clone().unwrap_or_else(|| "capture failed".to_string());
-            (format!("(AI not called — no PNG.) {err}"), format!("Capture failed: {err}"), None, None)
+            (
+                format!("(AI not called — no PNG.) {err}"),
+                format!("Capture failed: {err}"),
+                None,
+                None,
+                None,
+            )
         };
 
         let payload = MacroFlowResult {
@@ -873,22 +1702,92 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             reply,
             capture_ok,
             capture_error,
+            macro_mode: m.mode,
+            edit_targets: edit_targets_opt,
         };
 
+        let scroll_slice_count = slices_opt.as_ref().map(|s| s.len()).unwrap_or(0);
+
+        // After multi-slice scroll capture the viewport is at the **bottom** slice. Always rewind
+        // to the top here — not only when OCR produced overlay boxes. Otherwise a run where every
+        // anchor misses OCR (or JSON failed) leaves the document scrolled down with no navigation
+        // logs and no way to continue from slice 0.
+        #[cfg(windows)]
+        if m.scroll_capture && scroll_slice_count > 1 {
+            if let Err(e) =
+                scroll_capture::rewind_to_first_slice_after_capture(&app, scroll_slice_count)
+            {
+                eprintln!("scope: rewind to first slice after capture: {e}");
+            }
+        }
+
         // Overlay: dismiss leftover runs unless we drew new highlights this run.
-        if let (Some(meta), Some(boxes)) = (meta_opt.as_ref(), boxes_opt.as_ref()) {
-            if boxes.is_empty() {
+        if let Some((step_metas, steps, step_slice_indices)) = &overlay_bundle_opt {
+            let total = overlay_step_box_count(steps);
+            if total == 0 || step_metas.is_empty() {
                 overlay_dismiss_impl(&app);
             } else {
-                overlay_begin_session(&app, meta, vec![boxes.clone()]);
-                match show_overlay_window(&app, meta) {
+                let total_slices_u32: u32 = scroll_slice_count.try_into().unwrap_or(u32::MAX);
+
+                // Rewind already ran above for multi-slice capture. From slice 0, scroll down to
+                // the first step's slice so we always approach the target from above (last slice may
+                // be partial → up-only math is unreliable).
+                #[cfg(not(windows))]
+                let viewport_slice: u32 = 0;
+                #[cfg(windows)]
+                let mut viewport_slice: u32 = 0;
+                #[cfg(windows)]
+                if m.scroll_capture && scroll_slice_count > 1 {
+                    let log_nav = mock_return_logging_enabled();
+                    if log_nav {
+                        eprintln!(
+                            "scope[nav]: capture done, {scroll_slice_count} slices; step slice plan = {step_slice_indices:?}"
+                        );
+                    }
+                    let target_first = step_slice_indices.first().copied().unwrap_or(0);
+                    if target_first > 0 {
+                        if log_nav {
+                            eprintln!(
+                                "scope[nav]: scrolling to first step slice {target_first} from slice 0"
+                            );
+                        }
+                        match scroll_to_target_slice(&app, viewport_slice, target_first) {
+                            Ok(v) => viewport_slice = v,
+                            Err(e) => eprintln!("scope: scroll to first step slice: {e}"),
+                        }
+                    } else if log_nav {
+                        eprintln!("scope[nav]: first step is on slice 0, no extra scroll needed");
+                    }
+                    // `scroll_to_target_slice` already settled the view; no extra sleep needed
+                    // before we show the overlay.
+                }
+
+                let overlay_interactive = m.mode == MacroMode::EditSuggestion
+                    && steps.iter().flatten().any(|b| !b.find.trim().is_empty());
+
+                overlay_begin_session(
+                    &app,
+                    step_metas.clone(),
+                    step_slice_indices.clone(),
+                    steps.clone(),
+                    overlay_interactive,
+                    total_slices_u32,
+                    viewport_slice,
+                );
+
+                let meta0 = &step_metas[0];
+                let boxes0 = &steps[0];
+
+                match show_overlay_window(&app, meta0, overlay_interactive) {
                     Ok((_, just_created)) => {
-                        if let Err(e) = emit_overlay_boxes(&app, meta, boxes) {
+                        if let Err(e) = emit_overlay_boxes(&app, meta0, boxes0, overlay_interactive) {
                             eprintln!("scope: overlay emit: {e}");
                         }
                         if just_created {
                             std::thread::sleep(Duration::from_millis(350));
-                            if let Err(e) = emit_overlay_boxes(&app, meta, boxes) {
+                            if let Err(e) =
+                                emit_overlay_boxes(&app, meta0, boxes0, overlay_interactive)
+                            {
                                 eprintln!("scope: overlay emit (retry): {e}");
                             }
                         }
@@ -900,7 +1799,37 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             overlay_dismiss_impl(&app);
         }
 
-        if let Err(e) = show_macro_result_window(&app, payload) {
+        let skip_macro_panel = m.mode == MacroMode::EditSuggestion;
+        if skip_macro_panel {
+            if let Some(w) = app.get_webview_window(MACRO_RESULT_LABEL) {
+                let _ = w.hide();
+            }
+            if let Some(ref err) = payload.capture_error {
+                let _ = app.emit_to(
+                    "main",
+                    "scope:macro-flow-window-error",
+                    format!("Macro: {err}"),
+                );
+            } else if !payload.capture_ok {
+                let _ = app.emit_to(
+                    "main",
+                    "scope:macro-flow-window-error",
+                    format!("Macro: {}", payload.reply),
+                );
+            } else {
+                let missing_boxes = overlay_bundle_opt
+                    .as_ref()
+                    .map(|(_, st, _)| overlay_step_box_count(st) == 0)
+                    .unwrap_or(true);
+                if missing_boxes {
+                    let _ = app.emit_to(
+                        "main",
+                        "scope:macro-flow-window-error",
+                        format!("Macro: {}", payload.reply),
+                    );
+                }
+            }
+        } else if let Err(e) = show_macro_result_window(&app, payload) {
             eprintln!("scope: macro result window: {e}");
             let _ = app.emit_to(
                 "main",
@@ -968,6 +1897,258 @@ fn ai_chat(params: AiChatParams) -> Result<String, String> {
     ai::chat(params)
 }
 
+/// Mint a **one-shot** write token after an explicit Approve click. Required before any future scroll/click/type automation.
+#[tauri::command]
+fn mint_automation_approval(
+    gate: tauri::State<'_, automation::WriteApprovalGate>,
+) -> Result<WriteApprovalIssued, String> {
+    gate.mint()
+}
+
+#[tauri::command]
+fn revoke_automation_approval(gate: tauri::State<'_, automation::WriteApprovalGate>) {
+    gate.revoke();
+}
+
+/// Validates and consumes the token (single use). `readCaptureOnly` is a no-op gate for symmetry.
+#[tauri::command]
+fn consume_automation_approval(
+    gate: tauri::State<'_, automation::WriteApprovalGate>,
+    token: String,
+    action: AutomationActionKind,
+) -> Result<(), String> {
+    gate.try_consume(&token, action)
+}
+
+/// Map model box pixel coords to screen pixel rect (same math as the overlay WebView placement).
+fn overlay_box_screen_rect(meta: &CaptureMeta, b: &ModelBox) -> (i32, i32, u32, u32) {
+    let iw = meta.image_width.max(1) as f64;
+    let ih = meta.image_height.max(1) as f64;
+    let sx = meta.width as f64 / iw;
+    let sy = meta.height as f64 / ih;
+    let left = meta.left + ((b.x as f64) * sx).round() as i32;
+    let top = meta.top + ((b.y as f64) * sy).round() as i32;
+    let w = ((b.w as f64) * sx).round().max(1.0) as u32;
+    let h = ((b.h as f64) * sy).round().max(1.0) as u32;
+    (left, top, w, h)
+}
+
+/// Click point inside the highlight (screen px). Default is **LTR start** (slight inset from the
+/// left edge) so the caret is **before** the text to replace; `Shift+→` then extends over `find`.
+/// Use `SCOPE_EDIT_ANCHOR=center` only if you know the box aligns better that way (often mis-selects).
+fn overlay_box_click_point(meta: &CaptureMeta, b: &ModelBox) -> (i32, i32) {
+    let iw = meta.image_width.max(1) as f64;
+    let ih = meta.image_height.max(1) as f64;
+    let sx = meta.width as f64 / iw;
+    let sy = meta.height as f64 / ih;
+
+    let mode = std::env::var("SCOPE_EDIT_ANCHOR")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let use_center = matches!(mode.as_str(), "center" | "middle");
+
+    let (ax, ay) = if use_center {
+        (
+            b.x as f64 + (b.w as f64) * 0.5,
+            b.y as f64 + (b.h as f64) * 0.5,
+        )
+    } else {
+        let inset = (b.w as f64 * 0.1).clamp(2.0, 16.0);
+        (
+            b.x as f64 + inset,
+            b.y as f64 + (b.h as f64) * 0.5,
+        )
+    };
+
+    let screen_x = meta.left + (ax * sx).round() as i32;
+    let screen_y = meta.top + (ay * sy).round() as i32;
+    (screen_x, screen_y)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EditExecuteDone {
+    box_id: u32,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn resolve_overlay_box_for_execute(
+    app: &AppHandle,
+    box_id: u32,
+) -> Result<(CaptureMeta, ModelBox), String> {
+    let nav = app
+        .try_state::<OverlayNavigator>()
+        .ok_or_else(|| "Internal: overlay state missing.".to_string())?;
+    let g = nav
+        .0
+        .lock()
+        .map_err(|_| "overlay lock poisoned".to_string())?;
+    let sess = g.session.as_ref().ok_or_else(|| {
+        "No overlay session — run the macro again so highlights match this capture.".to_string()
+    })?;
+    if sess.current >= sess.steps.len() {
+        return Err("Overlay step is out of date — run the macro again.".into());
+    }
+    let boxes = &sess.steps[sess.current];
+    let b = boxes
+        .get(box_id as usize)
+        .ok_or_else(|| {
+            format!("Unknown highlight (id {box_id}) — dismiss the overlay and re-run the macro.")
+        })?
+        .clone();
+    Ok((sess.step_metas[sess.current].clone(), b))
+}
+
+/// Run one **suggestion**: resolve the highlight from the cached overlay session, then (on a worker
+/// thread) focus the document, click the stored anchor, **delete** the selected `find` span, and
+/// **insert** `replace`. Invoke only passes **`boxId`**; completion is **`scope:edit-execute-done`**.
+#[tauri::command]
+fn execute_find_replace(
+    app: AppHandle,
+    macro_target: State<'_, MacroTargetHwnd>,
+    box_id: u32,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (&app, &macro_target, box_id);
+        return Err("Find/replace execute is only available on Windows.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        let hwnd_isize = macro_target
+            .0
+            .lock()
+            .map_err(|_| "macro target HWND lock poisoned".to_string())?
+            .ok_or_else(|| {
+                "No saved target window. Press the macro hotkey while the document (e.g. Google Doc) is focused."
+                    .to_string()
+            })?;
+        let hwnd_raw = hwnd_isize;
+
+        let (meta, highlighted) = resolve_overlay_box_for_execute(&app, box_id)?;
+        if highlighted.find.trim().is_empty() {
+            return Err("Nothing to find for this highlight — refresh the overlay.".into());
+        }
+
+        let (bl, bt, bw, bh) = overlay_box_screen_rect(&meta, &highlighted);
+        let (cx, cy) = overlay_box_click_point(&meta, &highlighted);
+        let pad: i32 = std::env::var("SCOPE_EDIT_CLICK_PADDING_PX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        automation::click_allowed_in_overlay_rect(cx, cy, bl, bt, bw, bh, pad)?;
+
+        let find = highlighted.find.clone();
+        let replace = highlighted.replace.clone();
+        let app = app.clone();
+
+        find_replace_exec::edit_debug_line(format!(
+            "execute_find_replace: box_id={box_id} click=({cx},{cy}) rect=({bl},{bt})+({bw}x{bh}) spawning worker"
+        ));
+
+        // The overlay webview is always-on-top over the capture region; SendInput clicks otherwise hit
+        // the overlay instead of the document. Hide it until automation finishes.
+        if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+            let _ = overlay.hide();
+            find_replace_exec::edit_debug_line(
+                "overlay window hidden so mouse/keyboard target the document under it",
+            );
+        }
+        let hide_settle_ms: u64 = std::env::var("SCOPE_EDIT_AFTER_OVERLAY_HIDE_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100);
+        std::thread::sleep(std::time::Duration::from_millis(hide_settle_ms));
+
+        std::thread::spawn(move || {
+            find_replace_exec::edit_debug_line(format!(
+                "worker START box_id={box_id} thread={:?}",
+                std::thread::current().id()
+            ));
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let result =
+                find_replace_exec::execute_overlay_suggestion(hwnd, cx, cy, &find, &replace);
+
+            // Paste can sit in a pending frame until Chrome has foreground time to composite.
+            // Refocus the document and wait so the update isn't stuck until the next key (e.g. Shift+Enter).
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let doc_repaint_ms: u64 = std::env::var("SCOPE_EDIT_DOC_REPAINT_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(280);
+            std::thread::sleep(std::time::Duration::from_millis(doc_repaint_ms));
+            find_replace_exec::edit_debug_line(format!(
+                "SetForegroundWindow(doc) + doc_repaint_ms={doc_repaint_ms} before emit"
+            ));
+
+            let (ok, error) = match result {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e)),
+            };
+            find_replace_exec::edit_debug_line(format!(
+                "worker END box_id={box_id} ok={ok} err={error:?}"
+            ));
+            let done = EditExecuteDone {
+                box_id,
+                ok,
+                error,
+            };
+            if let Err(e) = app.emit_to(OVERLAY_LABEL, "scope:edit-execute-done", done.clone()) {
+                eprintln!("scope: edit-execute-done emit failed: {e}");
+            } else {
+                find_replace_exec::edit_debug_line(format!(
+                    "emit scope:edit-execute-done box_id={box_id} ok={}",
+                    done.ok
+                ));
+            }
+
+            // Extra window before raising the always-on-top overlay (reduces races with compositing).
+            let before_show_ms: u64 = std::env::var("SCOPE_EDIT_BEFORE_OVERLAY_SHOW_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(360);
+            std::thread::sleep(std::time::Duration::from_millis(before_show_ms));
+            find_replace_exec::edit_debug_line(format!(
+                "slept before_show_ms={before_show_ms}"
+            ));
+
+            // Showing the overlay steals focus from Chrome; give the doc one more foreground slice
+            // so pasted text is painted (otherwise it may appear only after the next keystroke).
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let pre_show_doc_ms: u64 = std::env::var("SCOPE_EDIT_PRE_OVERLAY_SHOW_DOC_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(120);
+            std::thread::sleep(std::time::Duration::from_millis(pre_show_doc_ms));
+            find_replace_exec::edit_debug_line(format!(
+                "SetForegroundWindow(doc) + pre_show_doc_ms={pre_show_doc_ms} before overlay.show"
+            ));
+
+            let app_for_post = app.clone();
+            let app_for_cb = app.clone();
+            if let Err(e) = app_for_post.run_on_main_thread(move || {
+                post_edit_execute_overlay_ui(&app_for_cb, hwnd_raw, box_id, ok);
+            }) {
+                eprintln!("scope: post-edit overlay UI: {e}");
+            } else {
+                find_replace_exec::edit_debug_line(
+                    "post_edit_execute_overlay_ui scheduled on main thread",
+                );
+            }
+        });
+
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn save_macros(app: tauri::AppHandle, macros: Vec<MacroDef>) -> Result<(), String> {
     validate_macros_for_save(&macros)?;
@@ -981,12 +2162,231 @@ fn save_macros(app: tauri::AppHandle, macros: Vec<MacroDef>) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(test)]
+mod overlay_slice_tests {
+    use super::*;
+
+    fn cm(left: i32) -> CaptureMeta {
+        CaptureMeta {
+            left,
+            top: 0,
+            width: 400,
+            height: 600,
+            image_width: 400,
+            image_height: 600,
+        }
+    }
+
+    fn mock_box(slice_index: u32, label: &str) -> ModelBox {
+        ModelBox {
+            label: label.into(),
+            x: 8,
+            y: 8,
+            w: 40,
+            h: 24,
+            slice_index,
+            recommendation: String::new(),
+            find: String::new(),
+            replace: String::new(),
+        }
+    }
+
+    fn three_slices() -> Vec<(PathBuf, CaptureMeta)> {
+        vec![
+            (PathBuf::from("slice0.png"), cm(10)),
+            (PathBuf::from("slice1.png"), cm(110)),
+            (PathBuf::from("slice2.png"), cm(210)),
+        ]
+    }
+
+    #[test]
+    fn group_legacy_boxes_one_step_per_non_empty_slice() {
+        let slices = three_slices();
+        let parsed = ModelVisionResponse {
+            summary: String::new(),
+            anchors: vec![],
+            boxes: vec![
+                mock_box(0, "a"),
+                mock_box(1, "b"),
+                mock_box(2, "c"),
+            ],
+        };
+        let (metas, steps, indices) = group_legacy_boxes_by_slice(&slices, &parsed);
+        assert_eq!(metas.len(), 3);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(overlay_step_box_count(&steps), 3);
+        assert_eq!(metas[0].left, 10);
+        assert_eq!(metas[1].left, 110);
+        assert_eq!(metas[2].left, 210);
+        assert_eq!(steps[0][0].label, "a");
+        assert_eq!(steps[1][0].label, "b");
+        assert_eq!(steps[2][0].slice_index, 2);
+    }
+
+    #[test]
+    fn group_legacy_routes_oversized_slice_index_into_last_bucket() {
+        let slices = three_slices();
+        let parsed = ModelVisionResponse {
+            summary: String::new(),
+            anchors: vec![],
+            boxes: vec![mock_box(99, "far")],
+        };
+        let (metas, steps, indices) = group_legacy_boxes_by_slice(&slices, &parsed);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(metas[0].left, 210);
+        assert_eq!(indices, vec![2]);
+        assert_eq!(steps[0][0].label, "far");
+        // Normalized so the box agrees with the bucket it landed in.
+        assert_eq!(steps[0][0].slice_index, 2);
+    }
+
+    #[test]
+    fn resolve_multi_slice_legacy_boxes_produces_per_slice_steps() {
+        let slices = three_slices();
+        let parsed = ModelVisionResponse {
+            summary: "mock scroll".into(),
+            anchors: vec![],
+            boxes: vec![mock_box(0, "s0"), mock_box(1, "s1"), mock_box(2, "s2")],
+        };
+        let (metas, steps, indices) = resolve_highlight_boxes_for_slices(&slices, &parsed);
+        assert_eq!(metas.len(), 3);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(overlay_step_box_count(&steps), 3);
+    }
+
+    #[test]
+    fn resolve_skipped_slice_returns_correct_indices() {
+        // Boxes only on slice 0 and slice 2 → two steps with indices [0, 2].
+        let slices = three_slices();
+        let parsed = ModelVisionResponse {
+            summary: String::new(),
+            anchors: vec![],
+            boxes: vec![mock_box(0, "top"), mock_box(2, "bottom")],
+        };
+        let (_, steps, indices) = resolve_highlight_boxes_for_slices(&slices, &parsed);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(indices, vec![0, 2]);
+    }
+
+    fn four_slices() -> Vec<(PathBuf, CaptureMeta)> {
+        vec![
+            (PathBuf::from("slice0.png"), cm(10)),
+            (PathBuf::from("slice1.png"), cm(110)),
+            (PathBuf::from("slice2.png"), cm(210)),
+            (PathBuf::from("slice3.png"), cm(310)),
+        ]
+    }
+
+    /// Mirrors the multi-slice `SCOPE_MOCK_BOXES` mock layout (two edits on slice 1, third on slice 3).
+    /// Grouping must produce step 0 = slice 1 (two boxes) and step 1 = slice 3 (one box).
+    #[test]
+    fn mock_layout_two_on_slice_1_third_on_slice_3_groups_into_two_steps() {
+        let slices = four_slices();
+        let parsed = ModelVisionResponse {
+            summary: String::new(),
+            anchors: vec![],
+            boxes: vec![
+                mock_box(1, "[Replace this]"),
+                mock_box(1, "[Replace this 2]"),
+                mock_box(3, "[Replace this 3]"),
+            ],
+        };
+        let (metas, steps, indices) = resolve_highlight_boxes_for_slices(&slices, &parsed);
+        assert_eq!(indices, vec![1, 3]);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].len(), 2);
+        assert_eq!(steps[1].len(), 1);
+        assert_eq!(metas[0].left, 110);
+        assert_eq!(metas[1].left, 310);
+    }
+
+    /// Initial navigation for the mock layout: rewind to slice 0 then scroll down to slice 1.
+    /// Stepping further: from slice 1 to slice 3 (down 2 strides).
+    #[test]
+    fn mock_layout_navigation_plan_matches_expected_strides() {
+        // After rewind, viewport = 0; first step target = 1.
+        assert_eq!(super::slice_navigation_plan(0, 1), (0, 1));
+        // After completing slice 1's edits, advance to slice 3.
+        assert_eq!(super::slice_navigation_plan(1, 3), (0, 2));
+    }
+
+    /// On non-Windows (no OCR), `resolve_highlight_boxes_for_slices` must still pick up the legacy
+    /// boxes when anchors are present but OCR can't run. (On Windows the live path resolves anchors
+    /// → tight OCR boxes; verified separately by manual run with `SCOPE_MOCK_BOXES=1`.)
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_uses_legacy_boxes_when_no_ocr_available() {
+        let slices = four_slices();
+        let parsed = ModelVisionResponse {
+            summary: String::new(),
+            anchors: vec![ModelTextAnchor {
+                label: "Foo".into(),
+                text: "Foo".into(),
+                slice_index: 1,
+                recommendation: String::new(),
+                find: String::new(),
+                replace: String::new(),
+            }],
+            boxes: vec![mock_box(1, "fallback")],
+        };
+        let (_, steps, indices) = resolve_highlight_boxes_for_slices(&slices, &parsed);
+        assert_eq!(indices, vec![1]);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0][0].label, "fallback");
+    }
+
+    #[test]
+    fn anchor_probe_order_prefers_model_slice_index() {
+        assert_eq!(
+            super::anchor_probe_slice_indices(4, 2),
+            vec![2, 0, 1, 3]
+        );
+        assert_eq!(super::anchor_probe_slice_indices(3, 0), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn anchor_probe_out_of_range_hint_scans_in_order() {
+        assert_eq!(
+            super::anchor_probe_slice_indices(3, 99),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn anchor_probe_no_slices() {
+        assert!(super::anchor_probe_slice_indices(0, 0).is_empty());
+    }
+
+    #[test]
+    fn slice_nav_same_slice_is_noop() {
+        assert_eq!(super::slice_navigation_plan(0, 0), (0, 0));
+        assert_eq!(super::slice_navigation_plan(3, 3), (0, 0));
+    }
+
+    #[test]
+    fn slice_nav_downward_uses_delta_only() {
+        assert_eq!(super::slice_navigation_plan(0, 2), (0, 2));
+        assert_eq!(super::slice_navigation_plan(1, 4), (0, 3));
+    }
+
+    #[test]
+    fn slice_nav_upward_rewinds_then_descends_with_safety_stride() {
+        // Going up: rewind by (current + 1) for safety (doc clamps at top), then descend `target`.
+        assert_eq!(super::slice_navigation_plan(3, 1), (4, 1));
+        assert_eq!(super::slice_navigation_plan(2, 0), (3, 0));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_dotenv();
 
     tauri::Builder::default()
         .manage(OverlayNavigator::default())
+        .manage(automation::WriteApprovalGate::default())
+        .manage(MacroTargetHwnd::default())
         .setup(|app| {
             prune_captures_older_than_week(app.handle());
             let window = app
@@ -1012,9 +2412,13 @@ pub fn run() {
             ai_chat,
             apply_macro_hotkeys,
             capture_primary_display,
+            consume_automation_approval,
+            execute_find_replace,
             get_captures_dir,
             hide_macro_result_window,
             load_macros,
+            mint_automation_approval,
+            revoke_automation_approval,
             save_macros,
         ])
         .run(tauri::generate_context!())

@@ -29,6 +29,7 @@ Phases are **suggestions**, not commitments. Reorder based on what validates the
 - Optional “commentary” overlay: show callouts near highlighted text (e.g., email tone suggestions).
 - Optional region picker before capture.
 - Basic settings: model, temperature, capture target (active window vs display).
+- **Planning doc:** `docs/macro-automation-plan.md` — long-doc autoscroll + multi-capture, edit-suggestion nametags, and Execute (find/replace) milestones.
 
 **Exit criteria:** Non-author user can set up a chord without reading source code.
 
@@ -39,7 +40,7 @@ Phases are **suggestions**, not commitments. Reorder based on what validates the
 - Clear pre-send summary: “This image will be sent to {provider}.”
 - Redaction or crop tools; blocklist by app title or executable (platform-dependent).
 - Assisted navigation (opt-in): autoscroll + step-by-step click suggestions (user confirms each action).
-- Page reading helpers: scroll/click to collect context for summaries (e.g., email threads) with a visible “recording” indicator.
+- Page reading helpers: scroll/click to collect context for summaries (e.g., email threads) with a visible “recording” indicator (detailed sequencing in `docs/macro-automation-plan.md`).
 - Crash reporting with PII scrubbing; opt-in telemetry.
 
 **Exit criteria:** Privacy-and-security checklist in `docs/privacy-and-security.md` is largely implementable from the UI.

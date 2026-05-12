@@ -95,7 +95,7 @@ fn attach_inline_png(contents: &mut [serde_json::Value], b64: &str) -> Result<()
     Err("Gemini vision: no user turn to attach image to".to_string())
 }
 
-pub fn chat(messages: &[AiMessage], inline_png_b64: Option<&str>) -> Result<String, String> {
+pub fn chat(messages: &[AiMessage], inline_png_b64: &[String]) -> Result<String, String> {
     let key = std::env::var("GEMINI_API_KEY")
         .map_err(|_| "Missing GEMINI_API_KEY (set in src-tauri/.env)".to_string())?;
     if key.trim().is_empty() {
@@ -106,7 +106,7 @@ pub fn chat(messages: &[AiMessage], inline_png_b64: Option<&str>) -> Result<Stri
     let model = model.trim_start_matches("models/").to_string();
 
     let (mut contents, system) = to_gemini_contents(messages)?;
-    if let Some(b64) = inline_png_b64 {
+    for b64 in inline_png_b64 {
         attach_inline_png(&mut contents, b64)?;
     }
 
