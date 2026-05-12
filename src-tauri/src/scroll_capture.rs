@@ -1,13 +1,15 @@
 //! Autoscroll the foreground window with `SendInput` (wheel) and capture vertical slices as PNGs.
 
+#[cfg(windows)]
 use std::fs;
+#[cfg(windows)]
 use std::time::Duration;
 
 use tauri::AppHandle;
 
-use crate::{hwnd_client_rect_on_screen, CaptureMeta};
+use crate::CaptureMeta;
 #[cfg(windows)]
-use crate::{capture_rect_to_rgba, next_capture_png_path};
+use crate::{capture_rect_to_rgba, hwnd_client_rect_on_screen, next_capture_png_path};
 
 #[cfg(windows)]
 use windows::Win32::Foundation::POINT;

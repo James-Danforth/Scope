@@ -1723,11 +1723,6 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
 
         // Overlay: dismiss leftover runs unless we drew new highlights this run.
         if let Some((step_metas, steps, step_slice_indices)) = &overlay_bundle_opt {
-            #[cfg(windows)]
-            let use_scroll = m.scroll_capture;
-            #[cfg(not(windows))]
-            let use_scroll = false;
-
             let total = overlay_step_box_count(steps);
             if total == 0 || step_metas.is_empty() {
                 overlay_dismiss_impl(&app);
@@ -1737,9 +1732,12 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 // Rewind already ran above for multi-slice capture. From slice 0, scroll down to
                 // the first step's slice so we always approach the target from above (last slice may
                 // be partial → up-only math is unreliable).
+                #[cfg(not(windows))]
+                let viewport_slice: u32 = 0;
+                #[cfg(windows)]
                 let mut viewport_slice: u32 = 0;
                 #[cfg(windows)]
-                if use_scroll && scroll_slice_count > 1 {
+                if m.scroll_capture && scroll_slice_count > 1 {
                     let log_nav = mock_return_logging_enabled();
                     if log_nav {
                         eprintln!(
