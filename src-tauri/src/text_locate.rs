@@ -4,6 +4,14 @@ use std::path::Path;
 
 use crate::{ModelBox, ModelTextAnchor};
 
+/// Options for [`boxes_from_anchors_png`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoxesFromAnchorsOpts {
+    /// When false, per-anchor "not found" lines are suppressed (used while probing scroll slices
+    /// for a single anchor — otherwise the same miss is logged once per slice).
+    pub log_misses: bool,
+}
+
 #[cfg(windows)]
 fn norm(s: &str) -> String {
     s.chars()
@@ -13,6 +21,44 @@ fn norm(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Fold Unicode for robust substring match between **model text** and **Windows OCR** output.
+/// Handles smart quotes vs ASCII, combining accents (`Salté` vs `Salte`), NBSP, etc., and common
+/// cases where OCR splits `C++` into `c + +`.
+#[cfg(windows)]
+fn fold_for_ocr(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+
+    let decomposed: String = s.chars().nfkd().filter(|c| !is_combining_mark(*c)).collect();
+    let mut out = String::with_capacity(decomposed.len());
+    for c in decomposed.chars() {
+        out.push(match c {
+            '\u{2018}' | '\u{2019}' | '\u{02BC}' | '\u{02BB}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2013}' | '\u{2014}' => '-',
+            '\u{00A0}' | '\u{202F}' => ' ',
+            '？' => '?',
+            '！' => '!',
+            _ => c,
+        });
+    }
+    // OCR often reads "C++" as separate tokens; collapse after spaces are normalized.
+    let mut t = out;
+    for _ in 0..8 {
+        let before = t.clone();
+        t = t
+            .replace("c + +", "c++")
+            .replace("c ++", "c++")
+            .replace("c+ +", "c++")
+            .replace("f + +", "f++")
+            .replace("f ++", "f++");
+        if t == before {
+            break;
+        }
+    }
+    t
 }
 
 #[cfg(windows)]
@@ -80,14 +126,155 @@ fn union_line_words(line: &windows::Media::Ocr::OcrLine) -> Option<windows::Foun
     Some(u)
 }
 
-/// Run Windows.Media.Ocr on the PNG and outline each anchor (`text`) by matching OCR lines / words.
+/// Tight rect around OCR words whose folded text, space-joined, contains `needle_fold` (or
+/// `find_fold` if longer and present). Falls back to full-line union.
+#[cfg(windows)]
+fn needle_rect_in_line(
+    line: &windows::Media::Ocr::OcrLine,
+    needle_fold: &str,
+    find_fold: &str,
+) -> Option<windows::Foundation::Rect> {
+    let words = line.Words().ok()?;
+    let n = words.Size().ok()?;
+    if n == 0 {
+        return union_line_words(line);
+    }
+
+    let mut pieces: Vec<(String, windows::Foundation::Rect)> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let w = words.GetAt(i).ok()?;
+        let wt = norm(&w.Text().ok()?.to_string());
+        let wf = fold_for_ocr(&wt);
+        let r = w.BoundingRect().ok()?;
+        pieces.push((wf, r));
+    }
+
+    let mut concat = String::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (wf, _) in &pieces {
+        let start = concat.len();
+        if !concat.is_empty() {
+            concat.push(' ');
+        }
+        concat.push_str(wf);
+        spans.push((start, concat.len()));
+    }
+
+    let union_all = || -> Option<windows::Foundation::Rect> {
+        let mut u = pieces.first()?.1;
+        for (_, r) in pieces.iter().skip(1) {
+            u = union_rect(u, *r);
+        }
+        Some(u)
+    };
+
+    let try_sub = |sub: &str| -> Option<windows::Foundation::Rect> {
+        if sub.is_empty() {
+            return None;
+        }
+        let idx = concat.find(sub)?;
+        let end = idx + sub.len();
+        let mut acc: Option<windows::Foundation::Rect> = None;
+        for (wi, (ws, we)) in spans.iter().enumerate() {
+            if *we <= idx || *ws >= end {
+                continue;
+            }
+            let r = pieces[wi].1;
+            acc = Some(match acc {
+                None => r,
+                Some(a) => union_rect(a, r),
+            });
+        }
+        acc
+    };
+
+    try_sub(needle_fold)
+        .or_else(|| try_sub(find_fold).filter(|_| !find_fold.is_empty() && find_fold != needle_fold))
+        .or_else(union_all)
+}
+
+#[cfg(windows)]
+struct AnchorPrep {
+    needle_fold: String,
+    pre_fold: String,
+    post_fold: String,
+}
+
+#[cfg(windows)]
+fn prep_anchor(a: &ModelTextAnchor) -> Option<AnchorPrep> {
+    let needle_fold = fold_for_ocr(&norm(a.text.trim()));
+    if needle_fold.is_empty() {
+        return None;
+    }
+    let find_fold = fold_for_ocr(&norm(a.find.trim()));
+    let (pre, post) = if find_fold.is_empty() {
+        (String::new(), String::new())
+    } else if let Some(idx) = find_fold.find(&needle_fold) {
+        (
+            find_fold[..idx].trim().to_string(),
+            find_fold[idx + needle_fold.len()..].trim().to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    Some(AnchorPrep {
+        needle_fold,
+        pre_fold: pre,
+        post_fold: post,
+    })
+}
+
+#[cfg(windows)]
+fn longest_common_suffix_bytes(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let n = ab.len().min(bb.len());
+    let mut count = 0;
+    for i in 1..=n {
+        if ab[ab.len() - i] == bb[bb.len() - i] {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+#[cfg(windows)]
+fn longest_common_prefix_bytes(a: &str, b: &str) -> usize {
+    a.as_bytes()
+        .iter()
+        .zip(b.as_bytes().iter())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+#[cfg(windows)]
+fn score_line_match(line_fold: &str, prep: &AnchorPrep) -> Option<i64> {
+    let idx = line_fold.find(&prep.needle_fold)?;
+    let line_pre = &line_fold[..idx];
+    let line_post = &line_fold[idx + prep.needle_fold.len()..];
+
+    let mut score: i64 = 1_000;
+    if !prep.pre_fold.is_empty() {
+        score += longest_common_suffix_bytes(&prep.pre_fold, line_pre) as i64 * 10;
+    }
+    if !prep.post_fold.is_empty() {
+        score += longest_common_prefix_bytes(&prep.post_fold, line_post) as i64 * 10;
+    }
+    score -= (line_fold.len() as i64).saturating_sub(prep.needle_fold.len() as i64) / 8;
+    Some(score)
+}
+
 #[cfg(windows)]
 pub fn boxes_from_anchors_png(
     png_path: &Path,
     image_width: u32,
     image_height: u32,
     anchors: &[ModelTextAnchor],
-) -> Result<Vec<ModelBox>, String> {
+    opts: BoxesFromAnchorsOpts,
+) -> Result<Vec<Option<ModelBox>>, String> {
+    use std::collections::HashSet;
     use std::fs;
     use windows::{
         Graphics::Imaging::BitmapDecoder,
@@ -96,10 +283,14 @@ pub fn boxes_from_anchors_png(
         Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
     };
 
+    let mut out: Vec<Option<ModelBox>> = vec![None; anchors.len()];
+    if anchors.is_empty() {
+        return Ok(out);
+    }
+
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
-
     struct RoGuard;
     impl Drop for RoGuard {
         fn drop(&mut self) {
@@ -109,10 +300,6 @@ pub fn boxes_from_anchors_png(
         }
     }
     let _ro = RoGuard;
-
-    if anchors.is_empty() {
-        return Ok(Vec::new());
-    }
 
     let bytes = fs::read(png_path).map_err(|e| format!("read png: {e}"))?;
 
@@ -126,9 +313,7 @@ pub fn boxes_from_anchors_png(
         .get()
         .map_err(|e| format!("StoreAsync: {e:?}"))?;
     let _ = writer.DetachStream();
-    stream
-        .Seek(0)
-        .map_err(|e| format!("Seek: {e:?}"))?;
+    stream.Seek(0).map_err(|e| format!("Seek: {e:?}"))?;
 
     let decoder = BitmapDecoder::CreateAsync(&stream)
         .map_err(|e| format!("CreateAsync start: {e:?}"))?
@@ -151,47 +336,73 @@ pub fn boxes_from_anchors_png(
     let lines = ocr_result.Lines().map_err(|e| format!("Lines: {e:?}"))?;
     let n_lines = lines.Size().map_err(|e| format!("lines Size: {e:?}"))?;
 
-    let mut out = Vec::new();
+    let mut line_fold_cache: Vec<Option<String>> = Vec::with_capacity(n_lines as usize);
+    for li in 0..n_lines {
+        let line = lines
+            .GetAt(li)
+            .map_err(|e| format!("GetAt line: {e:?}"))?;
+        let text = line
+            .Text()
+            .map_err(|e| format!("line Text: {e:?}"))?
+            .to_string();
+        let folded = fold_for_ocr(&norm(&text));
+        line_fold_cache.push(if folded.is_empty() { None } else { Some(folded) });
+    }
 
-    'anchor_loop: for a in anchors {
-        let needle = norm(a.text.trim());
-        if needle.is_empty() {
+    let preps: Vec<Option<AnchorPrep>> = anchors.iter().map(prep_anchor).collect();
+    let mut claimed_lines: HashSet<usize> = HashSet::new();
+
+    for (ai, prep_opt) in preps.iter().enumerate() {
+        let Some(prep) = prep_opt else {
             continue;
-        }
-
-        let mut best: Option<(i32, windows::Foundation::Rect)> = None;
-
-        for i in 0..n_lines {
-            let line = lines.GetAt(i).map_err(|e| format!("GetAt line: {e:?}"))?;
-            let hay = norm(
-                &line
-                    .Text()
-                    .map_err(|e| format!("line Text: {e:?}"))?
-                    .to_string(),
-            );
-            if !hay.contains(&needle) {
+        };
+        let find_fold = fold_for_ocr(&norm(anchors[ai].find.trim()));
+        let mut best: Option<(i64, usize)> = None;
+        for (li, slot) in line_fold_cache.iter().enumerate() {
+            if claimed_lines.contains(&li) {
                 continue;
             }
-            if let Some(r) = union_line_words(&line) {
-                let score = hay.len() as i32 - needle.len() as i32;
-                match best {
-                    None => best = Some((score, r)),
-                    Some((s0, _)) if score < s0 => best = Some((score, r)),
-                    _ => {}
+            let Some(line_fold) = slot else {
+                continue;
+            };
+            let Some(score) = score_line_match(line_fold, prep) else {
+                continue;
+            };
+            match best {
+                None => best = Some((score, li)),
+                Some((s0, _)) if score > s0 => best = Some((score, li)),
+                _ => {}
+            }
+        }
+        if let Some((_, li)) = best {
+            claimed_lines.insert(li);
+            let line = lines
+                .GetAt(li as u32)
+                .map_err(|e| format!("GetAt winning line: {e:?}"))?;
+            let rect = needle_rect_in_line(&line, &prep.needle_fold, &find_fold);
+            if let Some(rect) = rect {
+                if let Some(b) = rect_to_box(&anchors[ai], rect, image_width, image_height, 8, 2)
+                {
+                    out[ai] = Some(b);
                 }
             }
         }
+    }
 
-        if let Some((_, r)) = best {
-            if let Some(b) = rect_to_box(a, r, image_width, image_height, 8, 2) {
-                out.push(b);
-                continue 'anchor_loop;
-            }
+    for (ai, prep_opt) in preps.iter().enumerate() {
+        if out[ai].is_some() {
+            continue;
+        }
+        let Some(prep) = prep_opt else {
+            continue;
+        };
+        if prep.needle_fold.contains(' ') {
+            continue;
         }
 
-        for i in 0..n_lines {
+        'word_loop: for li in 0..n_lines {
             let line = lines
-                .GetAt(i)
+                .GetAt(li)
                 .map_err(|e| format!("GetAt line (words): {e:?}"))?;
             let words = line.Words().map_err(|e| format!("Words: {e:?}"))?;
             let nw = words.Size().map_err(|e| format!("Words Size: {e:?}"))?;
@@ -199,23 +410,33 @@ pub fn boxes_from_anchors_png(
                 let w = words
                     .GetAt(wi)
                     .map_err(|e| format!("GetAt word: {e:?}"))?;
-                let wt = norm(&w.Text().map_err(|e| format!("word Text: {e:?}"))?.to_string());
-                if wt.contains(&needle) || needle.contains(&wt) || wt.starts_with(&needle) {
+                let wt = fold_for_ocr(&norm(
+                    &w.Text()
+                        .map_err(|e| format!("word Text: {e:?}"))?
+                        .to_string(),
+                ));
+                if wt.contains(&prep.needle_fold) {
                     let r = w
                         .BoundingRect()
                         .map_err(|e| format!("BoundingRect: {e:?}"))?;
-                    if let Some(b) = rect_to_box(a, r, image_width, image_height, 8, 2) {
-                        out.push(b);
-                        continue 'anchor_loop;
+                    if let Some(b) = rect_to_box(&anchors[ai], r, image_width, image_height, 8, 2) {
+                        out[ai] = Some(b);
+                        break 'word_loop;
                     }
                 }
             }
         }
+    }
 
-        eprintln!(
-            "scope: anchor not found via OCR label={:?} text={:?}",
-            a.label, a.text
-        );
+    if opts.log_misses {
+        for (ai, b) in out.iter().enumerate() {
+            if b.is_none() {
+                eprintln!(
+                    "scope: anchor not found via OCR label={:?} text={:?}",
+                    anchors[ai].label, anchors[ai].text
+                );
+            }
+        }
     }
 
     Ok(out)
@@ -226,7 +447,11 @@ pub fn boxes_from_anchors_png(
     _png_path: &Path,
     _image_width: u32,
     _image_height: u32,
-    _anchors: &[ModelTextAnchor],
-) -> Result<Vec<ModelBox>, String> {
-    Err("text anchors require Windows OCR".into())
+    anchors: &[ModelTextAnchor],
+    _opts: BoxesFromAnchorsOpts,
+) -> Result<Vec<Option<ModelBox>>, String> {
+    Err(format!(
+        "text anchors require Windows OCR (got {} anchors)",
+        anchors.len()
+    ))
 }

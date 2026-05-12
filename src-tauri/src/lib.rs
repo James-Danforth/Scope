@@ -95,6 +95,24 @@ struct OverlayNavigatorInner {
 
 #[derive(Default)]
 struct OverlayNavigator(Mutex<OverlayNavigatorInner>);
+
+/// Parse a truthy env var (`1` / `true` / `yes`, case-insensitive). Anything else (including unset
+/// and parse errors) is falsy.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes"
+        })
+        .unwrap_or(false)
+}
+
+/// `SCOPE_MOCK_RETURN=1` enables verbose dev logging for the captured AI / mock response anchors
+/// and the per-slice scroll navigation plan. Off by default to keep the dev terminal quiet.
+fn mock_return_logging_enabled() -> bool {
+    env_flag("SCOPE_MOCK_RETURN")
+}
+
 /// Fixed vertical size: room for toolbar + orb + padding (must match `tauri.conf.json` window height).
 const OVERLAY_HEIGHT: u32 = 336;
 const MARGIN_PX: i32 = 16;
@@ -202,9 +220,15 @@ fn resolve_highlight_boxes(
             meta.image_width,
             meta.image_height,
             &parsed.anchors,
+            text_locate::BoxesFromAnchorsOpts::default(),
         ) {
-            Ok(v) if !v.is_empty() => return v,
-            Ok(_) => eprintln!("scope: OCR anchors: no matches"),
+            Ok(v) => {
+                let boxes: Vec<ModelBox> = v.into_iter().flatten().collect();
+                if !boxes.is_empty() {
+                    return boxes;
+                }
+                eprintln!("scope: OCR anchors: no matches");
+            }
             Err(e) => eprintln!("scope: OCR anchors: {e}"),
         }
     }
@@ -266,10 +290,56 @@ fn assign_anchors_to_slices(
     slices: &[(PathBuf, CaptureMeta)],
     parsed: &ModelVisionResponse,
 ) -> (Vec<CaptureMeta>, Vec<Vec<ModelBox>>, Vec<u32>) {
+    use std::collections::BTreeMap;
+
     let mut assignments: Vec<Vec<ModelBox>> = vec![vec![]; slices.len()];
-    for anchor in &parsed.anchors {
+    let mut placed = vec![false; parsed.anchors.len()];
+    if slices.is_empty() {
+        return (vec![], vec![], vec![]);
+    }
+    let last_si = slices.len() - 1;
+
+    // Phase 1 — batch by hinted slice so the OCR resolver can de-duplicate among anchors that
+    // share `text`. Without this, two anchors with text="[Replace this]" on the same slice both
+    // pick the first occurrence and we end up "replacing" one placeholder twice.
+    let mut by_hint: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (ai, anchor) in parsed.anchors.iter().enumerate() {
+        let hint = (anchor.slice_index as usize).min(last_si);
+        by_hint.entry(hint).or_default().push(ai);
+    }
+    for (si, ais) in &by_hint {
+        let (path, meta) = &slices[*si];
+        let local: Vec<ModelTextAnchor> = ais.iter().map(|i| parsed.anchors[*i].clone()).collect();
+        match crate::text_locate::boxes_from_anchors_png(
+            path,
+            meta.image_width,
+            meta.image_height,
+            &local,
+            crate::text_locate::BoxesFromAnchorsOpts::default(),
+        ) {
+            Ok(opts) => {
+                for (idx_in_local, opt) in opts.into_iter().enumerate() {
+                    if let Some(mut b) = opt {
+                        b.slice_index = *si as u32;
+                        assignments[*si].push(b);
+                        placed[ais[idx_in_local]] = true;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("scope: OCR anchors on slice {si}: {e}");
+            }
+        }
+    }
+
+    // Phase 2 — for anchors that didn't land in their hinted slice (e.g. AI got the slice
+    // wrong, or the placeholder was visually clipped at the slice edge), probe other slices.
+    // No cross-call dedup here — uncommon path, simpler to keep linear.
+    for (ai, anchor) in parsed.anchors.iter().enumerate() {
+        if placed[ai] {
+            continue;
+        }
         let probe = anchor_probe_slice_indices(slices.len(), anchor.slice_index);
-        let mut placed = false;
         for si in probe {
             let (path, meta) = &slices[si];
             match crate::text_locate::boxes_from_anchors_png(
@@ -277,19 +347,22 @@ fn assign_anchors_to_slices(
                 meta.image_width,
                 meta.image_height,
                 std::slice::from_ref(anchor),
+                crate::text_locate::BoxesFromAnchorsOpts {
+                    log_misses: false,
+                },
             ) {
-                Ok(mut v) if !v.is_empty() => {
-                    for mb in &mut v {
-                        mb.slice_index = si as u32;
+                Ok(opts) => {
+                    if let Some(Some(mut b)) = opts.into_iter().next() {
+                        b.slice_index = si as u32;
+                        assignments[si].push(b);
+                        placed[ai] = true;
+                        break;
                     }
-                    assignments[si].append(&mut v);
-                    placed = true;
-                    break;
                 }
-                _ => {}
+                Err(_) => {}
             }
         }
-        if !placed {
+        if !placed[ai] {
             eprintln!(
                 "scope: anchor not found in any scroll slice: {:?}",
                 anchor.text
@@ -441,14 +514,21 @@ fn hwnd_client_rect_on_screen(hwnd: HWND) -> Result<(i32, i32, u32, u32), String
     }
 }
 
+/// Synchronous BitBlt of `(left, top, width, height)` into a top-down RGBA buffer (PNG-ready
+/// without the PNG round-trip). Exposed so the scroll-capture loop can pipeline encoding off the
+/// hot path while still using the same GDI code that powers single-shot captures.
 #[cfg(windows)]
-fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u32) -> Result<(PathBuf, CaptureMeta), String> {
+pub(crate) fn capture_rect_to_rgba(
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("capture rect is empty".to_string());
     }
 
     unsafe {
-        // Screen DC for the target window area.
         let hdc_screen: HDC = GetWindowDC(None);
         if hdc_screen.0.is_null() {
             return Err("GetWindowDC failed".to_string());
@@ -480,7 +560,6 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             SRCCOPY,
         );
 
-        // Restore selection ASAP
         let _ = SelectObject(hdc_mem, old);
 
         if ok.is_err() {
@@ -490,12 +569,10 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             return Err("BitBlt failed".to_string());
         }
 
-        // Prepare BITMAPINFO for 32bpp BGRA
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width as i32,
-                // Negative height => top-down DIB (no vertical flip)
                 biHeight: -(height as i32),
                 biPlanes: 1,
                 biBitCount: 32,
@@ -525,7 +602,6 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             DIB_RGB_COLORS,
         );
 
-        // Cleanup GDI objects/DCs
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
@@ -534,7 +610,7 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             return Err("GetDIBits failed".to_string());
         }
 
-        // Convert BGRA -> RGBA in place
+        // Convert BGRA -> RGBA in place.
         for px in buf.chunks_exact_mut(4) {
             let b = px[0];
             let r = px[2];
@@ -543,28 +619,38 @@ fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u3
             px[3] = 255;
         }
 
-        let dir = captures_dir(app)?;
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_millis();
-        let path = dir.join(format!("capture-active-{ms}.png"));
-
-        let img = image::RgbaImage::from_raw(width, height, buf)
-            .ok_or_else(|| "failed to build RGBA image".to_string())?;
-        img.save(&path).map_err(|e| e.to_string())?;
-
-        let meta = CaptureMeta {
-            left,
-            top,
-            width,
-            height,
-            image_width: width,
-            image_height: height,
-        };
-        Ok((path, meta))
+        Ok(buf)
     }
+}
+
+/// Unique on-disk path for a capture PNG (microsecond-precision so back-to-back captures don't collide).
+#[cfg(windows)]
+pub(crate) fn next_capture_png_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = captures_dir(app)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_micros();
+    Ok(dir.join(format!("capture-active-{us}.png")))
+}
+
+#[cfg(windows)]
+fn capture_rect_png(app: &AppHandle, left: i32, top: i32, width: u32, height: u32) -> Result<(PathBuf, CaptureMeta), String> {
+    let buf = capture_rect_to_rgba(left, top, width, height)?;
+    let path = next_capture_png_path(app)?;
+    let img = image::RgbaImage::from_raw(width, height, buf)
+        .ok_or_else(|| "failed to build RGBA image".to_string())?;
+    img.save(&path).map_err(|e| e.to_string())?;
+    let meta = CaptureMeta {
+        left,
+        top,
+        width,
+        height,
+        image_width: width,
+        image_height: height,
+    };
+    Ok((path, meta))
 }
 
 #[cfg(windows)]
@@ -1061,9 +1147,11 @@ fn scroll_to_target_slice(
     target_slice: u32,
 ) -> Result<u32, String> {
     let (up, down) = slice_navigation_plan(current_slice, target_slice);
-    eprintln!(
-        "scope[nav]: viewport={current_slice} → target={target_slice} plan=up({up}) + down({down})"
-    );
+    if mock_return_logging_enabled() {
+        eprintln!(
+            "scope[nav]: viewport={current_slice} → target={target_slice} plan=up({up}) + down({down})"
+        );
+    }
     if up > 0 {
         scroll_capture::scroll_n_slices_up_like_capture(app, up)?;
     }
@@ -1128,10 +1216,12 @@ fn overlay_shift_enter(app: &AppHandle) {
         return;
     };
 
-    eprintln!(
-        "scope[nav]: shift_enter → next step on slice {} (viewport was {})",
-        a.target_slice, a.current_viewport
-    );
+    if mock_return_logging_enabled() {
+        eprintln!(
+            "scope[nav]: shift_enter → next step on slice {} (viewport was {})",
+            a.target_slice, a.current_viewport
+        );
+    }
 
     // Drive the wheel **without** holding the navigator lock — scroll math can take hundreds of ms.
     let new_viewport = match scroll_to_target_slice(app, a.current_viewport, a.target_slice) {
@@ -1346,12 +1436,7 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 Some((meta.image_width, meta.image_height)),
                 Some(slice_count),
             );
-            let use_mock_boxes = std::env::var("SCOPE_MOCK_BOXES")
-                .map(|v| {
-                    let v = v.to_ascii_lowercase();
-                    v == "1" || v == "true" || v == "yes"
-                })
-                .unwrap_or(false);
+            let use_mock_boxes = env_flag("SCOPE_MOCK_BOXES");
 
             let raw = if use_mock_boxes {
                 if m.mode == MacroMode::EditSuggestion {
@@ -1535,23 +1620,25 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 Ok(parsed) => {
                     // Log just the anchors so it's obvious what the model claimed vs. what the overlay
                     // ends up showing — easiest signal for "is this a model mistake or an OCR /
-                    // scroll bug?"
-                    if parsed.anchors.is_empty() {
-                        eprintln!(
-                            "scope[ai]: 0 anchors (summary: {})",
-                            parsed.summary.trim()
-                        );
-                    } else {
-                        eprintln!(
-                            "scope[ai]: {} anchor(s) (summary: {})",
-                            parsed.anchors.len(),
-                            parsed.summary.trim()
-                        );
-                        for (i, a) in parsed.anchors.iter().enumerate() {
+                    // scroll bug?" Gated on `SCOPE_MOCK_RETURN` so the dev terminal stays quiet by default.
+                    if mock_return_logging_enabled() {
+                        if parsed.anchors.is_empty() {
                             eprintln!(
-                                "scope[ai]:   #{i} slice={} label={:?} text={:?} find={:?} → replace={:?}",
-                                a.slice_index, a.label, a.text, a.find, a.replace
+                                "scope[ai]: 0 anchors (summary: {})",
+                                parsed.summary.trim()
                             );
+                        } else {
+                            eprintln!(
+                                "scope[ai]: {} anchor(s) (summary: {})",
+                                parsed.anchors.len(),
+                                parsed.summary.trim()
+                            );
+                            for (i, a) in parsed.anchors.iter().enumerate() {
+                                eprintln!(
+                                    "scope[ai]:   #{i} slice={} label={:?} text={:?} find={:?} → replace={:?}",
+                                    a.slice_index, a.label, a.text, a.find, a.replace
+                                );
+                            }
                         }
                     }
                     let (step_metas, overlay_steps, step_slice_indices) =
@@ -1590,9 +1677,11 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                     )
                 }
                 Err(parse_err) => {
-                    eprintln!(
-                        "scope[ai]: JSON parse failed ({parse_err}); raw response:\n{raw}"
-                    );
+                    if mock_return_logging_enabled() {
+                        eprintln!(
+                            "scope[ai]: JSON parse failed ({parse_err}); raw response:\n{raw}"
+                        );
+                    }
                     (prompt_sent, raw, None, Some(meta.clone()), None)
                 }
             }
@@ -1619,6 +1708,19 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
 
         let scroll_slice_count = slices_opt.as_ref().map(|s| s.len()).unwrap_or(0);
 
+        // After multi-slice scroll capture the viewport is at the **bottom** slice. Always rewind
+        // to the top here — not only when OCR produced overlay boxes. Otherwise a run where every
+        // anchor misses OCR (or JSON failed) leaves the document scrolled down with no navigation
+        // logs and no way to continue from slice 0.
+        #[cfg(windows)]
+        if m.scroll_capture && scroll_slice_count > 1 {
+            if let Err(e) =
+                scroll_capture::rewind_to_first_slice_after_capture(&app, scroll_slice_count)
+            {
+                eprintln!("scope: rewind to first slice after capture: {e}");
+            }
+        }
+
         // Overlay: dismiss leftover runs unless we drew new highlights this run.
         if let Some((step_metas, steps, step_slice_indices)) = &overlay_bundle_opt {
             #[cfg(windows)]
@@ -1632,34 +1734,34 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             } else {
                 let total_slices_u32: u32 = scroll_slice_count.try_into().unwrap_or(u32::MAX);
 
-                // After capture: viewport is at the last captured slice. Rewind to slice 0,
-                // then scroll **down** to the first step's slice so we always approach the
-                // target from above (last slice may be partial → up-only math is unreliable).
+                // Rewind already ran above for multi-slice capture. From slice 0, scroll down to
+                // the first step's slice so we always approach the target from above (last slice may
+                // be partial → up-only math is unreliable).
                 let mut viewport_slice: u32 = 0;
                 #[cfg(windows)]
                 if use_scroll && scroll_slice_count > 1 {
-                    eprintln!(
-                        "scope[nav]: capture done, {scroll_slice_count} slices; step slice plan = {step_slice_indices:?}"
-                    );
-                    if let Err(e) =
-                        scroll_capture::rewind_to_first_slice_after_capture(&app, scroll_slice_count)
-                    {
-                        eprintln!("scope: rewind to first slice after capture: {e}");
+                    let log_nav = mock_return_logging_enabled();
+                    if log_nav {
+                        eprintln!(
+                            "scope[nav]: capture done, {scroll_slice_count} slices; step slice plan = {step_slice_indices:?}"
+                        );
                     }
-                    viewport_slice = 0;
                     let target_first = step_slice_indices.first().copied().unwrap_or(0);
                     if target_first > 0 {
-                        eprintln!(
-                            "scope[nav]: scrolling to first step slice {target_first} from slice 0"
-                        );
+                        if log_nav {
+                            eprintln!(
+                                "scope[nav]: scrolling to first step slice {target_first} from slice 0"
+                            );
+                        }
                         match scroll_to_target_slice(&app, viewport_slice, target_first) {
                             Ok(v) => viewport_slice = v,
                             Err(e) => eprintln!("scope: scroll to first step slice: {e}"),
                         }
-                    } else {
+                    } else if log_nav {
                         eprintln!("scope[nav]: first step is on slice 0, no extra scroll needed");
                     }
-                    std::thread::sleep(Duration::from_millis(120));
+                    // `scroll_to_target_slice` already settled the view; no extra sleep needed
+                    // before we show the overlay.
                 }
 
                 let overlay_interactive = m.mode == MacroMode::EditSuggestion
