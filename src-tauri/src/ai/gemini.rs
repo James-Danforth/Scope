@@ -26,7 +26,9 @@ struct Part {
     text: Option<String>,
 }
 
-fn to_gemini_contents(messages: &[AiMessage]) -> Result<(Vec<serde_json::Value>, Option<String>), String> {
+fn to_gemini_contents(
+    messages: &[AiMessage],
+) -> Result<(Vec<serde_json::Value>, Option<String>), String> {
     let mut system_chunks: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for m in messages {
@@ -115,9 +117,8 @@ pub fn chat(messages: &[AiMessage], inline_png_b64: &[String]) -> Result<String,
         .build()
         .map_err(|e| e.to_string())?;
 
-    let base = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    );
+    let base =
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
     let mut url = Url::parse(&base).map_err(|e| e.to_string())?;
     url.query_pairs_mut().append_pair("key", &key);
 

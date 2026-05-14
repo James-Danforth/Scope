@@ -12,7 +12,7 @@ use crate::CaptureMeta;
 use crate::{capture_rect_to_rgba, hwnd_client_rect_on_screen, next_capture_png_path};
 
 #[cfg(windows)]
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -49,9 +49,15 @@ fn any_chrome_modifier_pressed() -> bool {
 #[cfg(windows)]
 fn force_release_chrome_modifiers() {
     let vks: [VIRTUAL_KEY; 9] = [
-        VK_LCONTROL, VK_RCONTROL, VK_CONTROL,
-        VK_LSHIFT, VK_RSHIFT, VK_SHIFT,
-        VK_LMENU, VK_RMENU, VK_MENU,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_CONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_SHIFT,
+        VK_LMENU,
+        VK_RMENU,
+        VK_MENU,
     ];
     let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len());
     unsafe {
@@ -116,9 +122,7 @@ const THUMB_H: u32 = 72;
 /// `image::imageops::resize` round-trip (~50-100ms per slice on typical client areas).
 #[cfg(windows)]
 fn rgba_thumb_y_fingerprint(buf: &[u8], w: u32, h: u32) -> Vec<u8> {
-    let expected = (w as usize)
-        .saturating_mul(h as usize)
-        .saturating_mul(4);
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     if w == 0 || h == 0 || buf.len() < expected {
         return vec![0u8; (THUMB_W * THUMB_H) as usize];
     }
@@ -240,7 +244,10 @@ fn send_wheel_notches_at_screen_point(
 /// Scroll the foreground window with the mouse wheel and capture the client area until the image
 /// stops changing, `max_slices` is reached, or the foreground `HWND` changes.
 #[cfg(windows)]
-pub fn capture_scroll_slices(app: &AppHandle, max_slices: usize) -> Result<Vec<(std::path::PathBuf, CaptureMeta)>, String> {
+pub fn capture_scroll_slices(
+    app: &AppHandle,
+    max_slices: usize,
+) -> Result<Vec<(std::path::PathBuf, CaptureMeta)>, String> {
     if max_slices == 0 {
         return Err("max_slices must be > 0".into());
     }
@@ -398,7 +405,20 @@ fn slice_scroll_env() -> (usize, u64, Option<i32>, u64) {
 /// what the original capture loop also does for the per-slice step (one `send_wheel_notches_…`
 /// call with `notches_per_slice` events).
 #[cfg(windows)]
-fn scroll_n_slices(direction: i32, slice_count: usize) -> Result<(), String> {
+fn hwnd_for_slice_scroll(hwnd_override: Option<isize>) -> Option<HWND> {
+    hwnd_override.filter(|&p| p != 0).map(|p| HWND(p as *mut _))
+}
+
+/// `hwnd_override`: when set, that window is brought to the foreground and wheel events are aimed at
+/// its **client rect center**. Use this for overlay-driven navigation so a topmost overlay does not
+/// intercept [`SendInput`](windows::Win32::UI::Input::KeyboardAndMouse::SendInput) wheel delivery
+/// (the cursor hits the window under the point, not necessarily the focused window).
+#[cfg(windows)]
+fn scroll_n_slices(
+    direction: i32,
+    slice_count: usize,
+    hwnd_override: Option<isize>,
+) -> Result<(), String> {
     if slice_count == 0 {
         return Ok(());
     }
@@ -415,28 +435,39 @@ fn scroll_n_slices(direction: i32, slice_count: usize) -> Result<(), String> {
     // navigation silently fails. Same hazard for any Ctrl-held trigger (becomes zoom).
     wait_for_modifier_release(modifier_release_timeout_ms);
 
+    let focus_settle_ms: u64 = std::env::var("SCOPE_SCROLL_FOCUS_SETTLE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80);
+
     unsafe {
-        let target = GetForegroundWindow();
+        let target = match hwnd_for_slice_scroll(hwnd_override) {
+            Some(h) => {
+                let _ = SetForegroundWindow(h);
+                std::thread::sleep(Duration::from_millis(focus_settle_ms));
+                h
+            }
+            None => {
+                let fg = GetForegroundWindow();
+                if fg.0.is_null() {
+                    return Err("No foreground window".into());
+                }
+                fg
+            }
+        };
         if target.0.is_null() {
             return Err("No foreground window".into());
         }
         let (wl, wt, ww, wh) = hwnd_client_rect_on_screen(target)?;
         let cx = wl + (ww as i32 / 2);
         let cy = wt + (wh as i32 / 2);
-        let _ = SetForegroundWindow(target);
 
         if let Some(total) = wheel_delta_override {
             for _ in 0..slice_count {
                 send_wheel_notches_at_screen_point(cx, cy, total * direction.signum(), 1, 0)?;
             }
         } else {
-            send_wheel_notches_at_screen_point(
-                cx,
-                cy,
-                direction,
-                total_notches,
-                inter_notch_ms,
-            )?;
+            send_wheel_notches_at_screen_point(cx, cy, direction, total_notches, inter_notch_ms)?;
         }
     }
 
@@ -454,14 +485,36 @@ fn scroll_n_slices(direction: i32, slice_count: usize) -> Result<(), String> {
 #[cfg(windows)]
 pub fn scroll_n_slices_down_like_capture(_app: &AppHandle, n: usize) -> Result<(), String> {
     let _ = _app;
-    scroll_n_slices(-WHEEL_NOTCH, n)
+    scroll_n_slices(-WHEEL_NOTCH, n, None)
+}
+
+/// Like [`scroll_n_slices_down_like_capture`], but wheel events target `hwnd` (macro document).
+#[cfg(windows)]
+pub fn scroll_n_slices_down_like_capture_hwnd(
+    _app: &AppHandle,
+    hwnd: Option<isize>,
+    n: usize,
+) -> Result<(), String> {
+    let _ = _app;
+    scroll_n_slices(-WHEEL_NOTCH, n, hwnd)
 }
 
 /// Scroll **up** by `n` captured “slice” strides (positive wheel = content moves up).
 #[cfg(windows)]
 pub fn scroll_n_slices_up_like_capture(_app: &AppHandle, n: usize) -> Result<(), String> {
     let _ = _app;
-    scroll_n_slices(WHEEL_NOTCH, n)
+    scroll_n_slices(WHEEL_NOTCH, n, None)
+}
+
+/// Like [`scroll_n_slices_up_like_capture`], but wheel events target `hwnd` (macro document).
+#[cfg(windows)]
+pub fn scroll_n_slices_up_like_capture_hwnd(
+    _app: &AppHandle,
+    hwnd: Option<isize>,
+    n: usize,
+) -> Result<(), String> {
+    let _ = _app;
+    scroll_n_slices(WHEEL_NOTCH, n, hwnd)
 }
 
 /// Convenience: one slice down. Wrapper kept for callers that step the overlay by one slice.
@@ -492,7 +545,10 @@ pub fn rewind_to_first_slice_after_capture(
 
 /// Non-Windows: caller should not use scroll mode; included for symmetry.
 #[cfg(not(windows))]
-pub fn capture_scroll_slices(_app: &AppHandle, _max_slices: usize) -> Result<Vec<(std::path::PathBuf, CaptureMeta)>, String> {
+pub fn capture_scroll_slices(
+    _app: &AppHandle,
+    _max_slices: usize,
+) -> Result<Vec<(std::path::PathBuf, CaptureMeta)>, String> {
     Err("Scroll capture is only available on Windows.".into())
 }
 

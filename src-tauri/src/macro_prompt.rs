@@ -17,7 +17,7 @@ const SYSTEM_GUARD_READ: &str = concat!(
     "\n  – If they request a fixed count (two, both, top three, numbered list, every item, etc.) → return exactly that many anchors for those targets. No extras.",
     "\n  – Otherwise → the fewest anchors that answer the Task (normally ≤4). Never add highlights for unrelated visible UI.",
     "\n  – One anchor per distinct target. Hard cap 8 anchors only when the Task clearly implies listing many.",
-    "\n`summary`: short; labels short; summary ≤280 characters.",
+    "\n`summary`: main explanation for **read** macros (shown in the app's top-right result panel); keep concise (≤280 characters when possible). If `summary` is empty, non-empty per-anchor `recommendation` text is shown there instead — use `summary` and/or `recommendation` so the user always sees your rationale.",
     "\nLegacy `boxes`: optional pixel rects {label,x,y,w,h} top-left + size on the screenshot grid; use only when you omit anchors. Prefer anchors.",
     "\n\nNon-read automation: The Scope app requires explicit user approval before any scroll-for-capture, click, or text injection. The model does not perform those actions by itself.",
 );
@@ -124,5 +124,8 @@ pub fn full_prompt_for_log(
     } else {
         "[+1 PNG to model]".into()
     };
-    format!("{}\n---\n{u}\n{img_note}", build_system_guard(m, slice_count))
+    format!(
+        "{}\n---\n{u}\n{img_note}",
+        build_system_guard(m, slice_count)
+    )
 }

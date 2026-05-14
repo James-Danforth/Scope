@@ -28,10 +28,14 @@ fn norm(s: &str) -> String {
 /// cases where OCR splits `C++` into `c + +`.
 #[cfg(windows)]
 fn fold_for_ocr(s: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
     use unicode_normalization::char::is_combining_mark;
+    use unicode_normalization::UnicodeNormalization;
 
-    let decomposed: String = s.chars().nfkd().filter(|c| !is_combining_mark(*c)).collect();
+    let decomposed: String = s
+        .chars()
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect();
     let mut out = String::with_capacity(decomposed.len());
     for c in decomposed.chars() {
         out.push(match c {
@@ -76,10 +80,8 @@ fn rect_to_box(
     let h0 = r.Height.ceil() as i32;
     let x = (x0.saturating_sub(pad_x)).clamp(0, iw.saturating_sub(1) as i32) as u32;
     let y = (y0.saturating_sub(pad_y)).clamp(0, ih.saturating_sub(1) as i32) as u32;
-    let w = (w0.saturating_add(pad_x * 2))
-        .clamp(1, (iw as i32).saturating_sub(x as i32)) as u32;
-    let h = (h0.saturating_add(pad_y * 2))
-        .clamp(1, (ih as i32).saturating_sub(y as i32)) as u32;
+    let w = (w0.saturating_add(pad_x * 2)).clamp(1, (iw as i32).saturating_sub(x as i32)) as u32;
+    let h = (h0.saturating_add(pad_y * 2)).clamp(1, (ih as i32).saturating_sub(y as i32)) as u32;
     Some(ModelBox {
         label: anchor.label.clone(),
         x,
@@ -94,7 +96,10 @@ fn rect_to_box(
 }
 
 #[cfg(windows)]
-fn union_rect(a: windows::Foundation::Rect, b: windows::Foundation::Rect) -> windows::Foundation::Rect {
+fn union_rect(
+    a: windows::Foundation::Rect,
+    b: windows::Foundation::Rect,
+) -> windows::Foundation::Rect {
     let ax2 = a.X + a.Width;
     let ay2 = a.Y + a.Height;
     let bx2 = b.X + b.Width;
@@ -189,7 +194,9 @@ fn needle_rect_in_line(
     };
 
     try_sub(needle_fold)
-        .or_else(|| try_sub(find_fold).filter(|_| !find_fold.is_empty() && find_fold != needle_fold))
+        .or_else(|| {
+            try_sub(find_fold).filter(|_| !find_fold.is_empty() && find_fold != needle_fold)
+        })
         .or_else(union_all)
 }
 
@@ -306,7 +313,9 @@ pub fn boxes_from_anchors_png(
     let stream = InMemoryRandomAccessStream::new().map_err(|e| format!("stream: {e:?}"))?;
     let writer =
         DataWriter::CreateDataWriter(&stream).map_err(|e| format!("DataWriter::new: {e:?}"))?;
-    writer.WriteBytes(&bytes).map_err(|e| format!("WriteBytes: {e:?}"))?;
+    writer
+        .WriteBytes(&bytes)
+        .map_err(|e| format!("WriteBytes: {e:?}"))?;
     writer
         .StoreAsync()
         .map_err(|e| format!("StoreAsync start: {e:?}"))?
@@ -338,15 +347,17 @@ pub fn boxes_from_anchors_png(
 
     let mut line_fold_cache: Vec<Option<String>> = Vec::with_capacity(n_lines as usize);
     for li in 0..n_lines {
-        let line = lines
-            .GetAt(li)
-            .map_err(|e| format!("GetAt line: {e:?}"))?;
+        let line = lines.GetAt(li).map_err(|e| format!("GetAt line: {e:?}"))?;
         let text = line
             .Text()
             .map_err(|e| format!("line Text: {e:?}"))?
             .to_string();
         let folded = fold_for_ocr(&norm(&text));
-        line_fold_cache.push(if folded.is_empty() { None } else { Some(folded) });
+        line_fold_cache.push(if folded.is_empty() {
+            None
+        } else {
+            Some(folded)
+        });
     }
 
     let preps: Vec<Option<AnchorPrep>> = anchors.iter().map(prep_anchor).collect();
@@ -381,8 +392,7 @@ pub fn boxes_from_anchors_png(
                 .map_err(|e| format!("GetAt winning line: {e:?}"))?;
             let rect = needle_rect_in_line(&line, &prep.needle_fold, &find_fold);
             if let Some(rect) = rect {
-                if let Some(b) = rect_to_box(&anchors[ai], rect, image_width, image_height, 8, 2)
-                {
+                if let Some(b) = rect_to_box(&anchors[ai], rect, image_width, image_height, 8, 2) {
                     out[ai] = Some(b);
                 }
             }
@@ -407,9 +417,7 @@ pub fn boxes_from_anchors_png(
             let words = line.Words().map_err(|e| format!("Words: {e:?}"))?;
             let nw = words.Size().map_err(|e| format!("Words Size: {e:?}"))?;
             for wi in 0..nw {
-                let w = words
-                    .GetAt(wi)
-                    .map_err(|e| format!("GetAt word: {e:?}"))?;
+                let w = words.GetAt(wi).map_err(|e| format!("GetAt word: {e:?}"))?;
                 let wt = fold_for_ocr(&norm(
                     &w.Text()
                         .map_err(|e| format!("word Text: {e:?}"))?

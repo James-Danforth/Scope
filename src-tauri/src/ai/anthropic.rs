@@ -24,8 +24,8 @@ pub fn chat(messages: &[AiMessage]) -> Result<String, String> {
         return Err("ANTHROPIC_API_KEY is empty".to_string());
     }
 
-    let model =
-        std::env::var("ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-3-5-haiku-20241022".to_string());
+    let model = std::env::var("ANTHROPIC_MODEL")
+        .unwrap_or_else(|_| "claude-3-5-haiku-20241022".to_string());
 
     let mut system_parts: Vec<String> = Vec::new();
     let mut api_messages = Vec::new();

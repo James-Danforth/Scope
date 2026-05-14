@@ -92,7 +92,10 @@ impl WriteApprovalGate {
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
             bytes.as_slice(),
         );
-        let mut g = self.0.lock().map_err(|_| "approval lock poisoned".to_string())?;
+        let mut g = self
+            .0
+            .lock()
+            .map_err(|_| "approval lock poisoned".to_string())?;
         *g = Some(OutstandingToken {
             token: token.clone(),
             issued_at: Instant::now(),
@@ -104,18 +107,17 @@ impl WriteApprovalGate {
     }
 
     /// Validates one-shot token, TTL, and that the action is expected kind; consumes the token.
-    pub fn try_consume(
-        &self,
-        token: &str,
-        kind: AutomationActionKind,
-    ) -> Result<(), String> {
+    pub fn try_consume(&self, token: &str, kind: AutomationActionKind) -> Result<(), String> {
         if matches!(
             kind,
             AutomationActionKind::ReadCaptureOnly | AutomationActionKind::ScrollForRead
         ) {
             return Ok(());
         }
-        let mut g = self.0.lock().map_err(|_| "approval lock poisoned".to_string())?;
+        let mut g = self
+            .0
+            .lock()
+            .map_err(|_| "approval lock poisoned".to_string())?;
         let Some(out) = g.take() else {
             return Err("No write approval — the user must click Approve first.".to_string());
         };
