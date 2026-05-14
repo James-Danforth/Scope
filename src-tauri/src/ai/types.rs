@@ -44,8 +44,8 @@ impl AiProviderId {
         }
         let s = raw.trim().to_ascii_lowercase();
         match s.as_str() {
-            "openai" | "openai_compat" | "openai-compatible" | "groq" | "together" | "openrouter"
-            | "mistral" | "xai" => Ok(Self::OpenAiCompat),
+            "openai" | "openai_compat" | "openai-compatible" | "groq" | "together"
+            | "openrouter" | "mistral" | "xai" => Ok(Self::OpenAiCompat),
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "gemini" | "google" => Ok(Self::Gemini),
             _ => Err(format!(

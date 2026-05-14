@@ -23,9 +23,10 @@ type OverlayPayload = {
   boxes: OverlayBox[];
 };
 
-/** Execute button bounds as % of canvas buffer (same box as full-window canvas). */
-type ExecHitPct = {
+/** Execute / Deny hit targets as % of full-window overlay (matches canvas buffer). */
+type ActionHit = {
   id: number;
+  kind: "execute" | "deny";
   left: number;
   top: number;
   width: number;
@@ -38,13 +39,80 @@ type EditExecuteDone = {
   error?: string;
 };
 
+function truncate(s: string, maxChars: number): string {
+  const t = s.trim();
+  if (t.length <= maxChars) return t;
+  return `${t.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/** Break a single token that is wider than `maxWidth` into chunks that fit (canvas measure). */
+function breakWordToFit(
+  ctx: CanvasRenderingContext2D,
+  word: string,
+  maxWidth: number,
+): string[] {
+  if (word.length === 0) return [""];
+  if (ctx.measureText(word).width <= maxWidth) return [word];
+  const out: string[] = [];
+  let rest = word;
+  while (rest.length > 0) {
+    let lo = 1;
+    let hi = rest.length;
+    let fit = 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const chunk = rest.slice(0, mid);
+      if (ctx.measureText(chunk).width <= maxWidth) {
+        fit = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (fit < 1) fit = 1;
+    out.push(rest.slice(0, fit));
+    rest = rest.slice(fit);
+  }
+  return out;
+}
+
+/** Word-wrap for overlay panel text so the full string can be shown (multi-line). */
+function wrapOverlaySummaryLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [""];
+  const lines: string[] = [];
+  let current = "";
+  for (const rawWord of words) {
+    for (const word of breakWordToFit(ctx, rawWord, maxWidth)) {
+      if (current.length === 0) {
+        current = word;
+        continue;
+      }
+      const tryLine = `${current} ${word}`;
+      if (ctx.measureText(tryLine).width <= maxWidth) {
+        current = tryLine;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+  }
+  if (current.length > 0) lines.push(current);
+  return lines;
+}
+
 export function OverlayWindow() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pendingExecuteRef = useRef<number | null>(null);
   const [payload, setPayload] = useState<OverlayPayload | null>(null);
   const [execNote, setExecNote] = useState<string | null>(null);
+  /** When set, both Execute and Deny are disabled for that suggestion row. */
   const [busyId, setBusyId] = useState<number | null>(null);
-  const [execHits, setExecHits] = useState<ExecHitPct[]>([]);
+  const [actionHits, setActionHits] = useState<ActionHit[]>([]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -65,7 +133,6 @@ export function OverlayWindow() {
       pendingExecuteRef.current = null;
       setBusyId(null);
       if (ok) {
-        // Remaining boxes: authoritative `scope:overlay-boxes` re-emit from Rust after session update.
         setExecNote(null);
       } else if (error) {
         setExecNote(error);
@@ -89,6 +156,18 @@ export function OverlayWindow() {
     }
   }, []);
 
+  const runDenyById = useCallback(async (id: number) => {
+    setBusyId(id);
+    setExecNote(null);
+    try {
+      await invoke("deny_overlay_suggestion", { boxId: id });
+    } catch (e) {
+      setExecNote(String(e));
+    } finally {
+      setBusyId(null);
+    }
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -105,29 +184,33 @@ export function OverlayWindow() {
     ctx.clearRect(0, 0, w, h);
 
     if (!payload || payload.boxes.length === 0) {
-      setExecHits([]);
+      setActionHits([]);
       return;
     }
 
-    const nextExecHits: ExecHitPct[] = [];
+    const nextHits: ActionHit[] = [];
 
     const sx = w / Math.max(1, payload.imageWidth);
     const sy = h / Math.max(1, payload.imageHeight);
 
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
-    const labelFont = `${Math.round(11 * dpr)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
-    const suggFont = `${Math.round(13 * dpr)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
-    const muteFont = `${Math.round(10 * dpr)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
-    const recFont = `${Math.round(11 * dpr)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
-    const execFont = `${Math.round(11 * dpr)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
-    const pad = 6 * dpr;
-    const lineH = 16 * dpr;
-    const miniLineH = 13 * dpr;
-    const mainLineH = 18 * dpr;
-    const execW = 82 * dpr;
-    const execH = 22 * dpr;
-    const gap = 4 * dpr;
+
+    const padX = 9 * dpr;
+    const padY = 8 * dpr;
+    const bodyPx = Math.round(12 * dpr);
+    const smallPx = Math.round(11 * dpr);
+    const bodyFont = `${bodyPx}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
+    const smallFont = `${smallPx}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto`;
+    const btnW = 60 * dpr;
+    const btnH = 24 * dpr;
+    const btnGap = 6 * dpr;
+    /** Space between wrapped summary and the button row. */
+    const rowGap = 10 * dpr;
+    const readBodyLine = Math.round(bodyPx * 1.2);
+    const readSmallLine = Math.round(smallPx * 1.2);
+    const readLineGap = 5 * dpr;
+    const gapAboveHighlight = 8 * dpr;
 
     for (const b of payload.boxes) {
       const x = b.x * sx;
@@ -136,125 +219,138 @@ export function OverlayWindow() {
       const bh = b.h * sy;
 
       ctx.strokeStyle = "rgba(110, 168, 255, 0.35)";
-      ctx.lineWidth = 6 * dpr;
+      ctx.lineWidth = 4 * dpr;
       ctx.strokeRect(x, y, bw, bh);
 
       ctx.strokeStyle = "rgba(110, 168, 255, 0.92)";
-      ctx.lineWidth = 2 * dpr;
+      ctx.lineWidth = 1.5 * dpr;
       ctx.strokeRect(x, y, bw, bh);
 
       const rec = (b.recommendation ?? "").trim();
-      const labelLine = b.label ? b.label.slice(0, 48) : "";
-      const showChrome = payload.interactive && (labelLine || rec || b.canExecute);
-
-      if (!showChrome) continue;
-
-      const rep = (b.replace ?? "").trim();
-      const fd = (b.find ?? "").trim();
-      const suggestText = rep
-        ? `→ ${rep.length > 100 ? `${rep.slice(0, 100)}…` : rep}`
-        : "→ (delete highlighted text only)";
-      const removesText =
-        fd && b.canExecute ? `Removes: ${fd.length > 76 ? `${fd.slice(0, 76)}…` : fd}` : "";
-
-      ctx.font = suggFont;
-      const suggestW = b.canExecute ? ctx.measureText(suggestText).width : 0;
-      ctx.font = muteFont;
-      const removesW = removesText ? ctx.measureText(removesText).width : 0;
-      ctx.font = labelFont;
-      const labelW = labelLine ? ctx.measureText(labelLine).width : 0;
-      ctx.font = recFont;
-      const recShort = rec.slice(0, 180);
-      const recW = rec ? ctx.measureText(recShort).width : 0;
-
-      const labelRowH = labelLine ? miniLineH + gap * 0.5 : 0;
+      const labelLine = b.label ? b.label.slice(0, 40) : "";
       const execMode = b.canExecute && payload.interactive;
-      const mainRowH = execMode ? Math.max(execH + 4 * dpr, mainLineH) : 0;
-      const findRowH = removesText ? miniLineH + gap * 0.5 : 0;
-      const recRowH = rec ? lineH + gap : 0;
-      const totalHeader = labelRowH + mainRowH + findRowH + recRowH;
-
-      const headerTop = Math.max(0, y - totalHeader - 8 * dpr);
-
-      const execRowMinW = execMode ? pad * 2 + suggestW + execW + pad * 2 : 0;
-      const panelW = Math.max(bw, execRowMinW, labelW + pad * 2, removesW + pad * 2, recW + pad * 2, 64 * dpr);
-
-      ctx.fillStyle = b.canExecute ? "rgba(22, 28, 38, 0.92)" : "rgba(16, 20, 28, 0.82)";
-      ctx.fillRect(x, headerTop, panelW, totalHeader + 8 * dpr);
-
-      ctx.strokeStyle = b.canExecute ? "rgba(180, 140, 255, 0.45)" : "rgba(110, 168, 255, 0.35)";
-      ctx.lineWidth = 1 * dpr;
-      ctx.strokeRect(x + 0.5 * dpr, headerTop + 0.5 * dpr, panelW, totalHeader + 8 * dpr);
-
-      let ty = headerTop + miniLineH - 1 * dpr;
-      if (labelLine && execMode) {
-        ctx.font = labelFont;
-        ctx.fillStyle = "rgba(180, 188, 204, 0.88)";
-        ctx.fillText(labelLine, x + pad, ty);
-        ty += labelRowH;
-      }
+      const showReadChrome = !execMode && (labelLine || rec);
 
       if (execMode) {
-        const mainTop = headerTop + (labelLine ? labelRowH : 0) + 2 * dpr;
-        const ex = x + panelW - pad - execW;
-        const ey = mainTop;
+        const fd = (b.find ?? "").trim();
+        const rep = (b.replace ?? "").trim();
+        const summary =
+          rep.length === 0 ? `Delete: ${fd}` : `Replace with: ${rep}`;
+
+        ctx.font = bodyFont;
+        const maxPanelOuter = Math.min(Math.max(1, w - 20 * dpr), Math.max(240 * dpr, bw + padX * 2));
+        const innerTextW = Math.max(56 * dpr, maxPanelOuter - padX * 2);
+        const lines = wrapOverlaySummaryLines(ctx, summary, innerTextW);
+        let maxLineW = 0;
+        for (const ln of lines) {
+          maxLineW = Math.max(maxLineW, ctx.measureText(ln).width);
+        }
+        /** Both buttons + gap + horizontal padding must fit inside the card. */
+        const minPanelForButtons = padX * 2 + btnW * 2 + btnGap;
+        const panelW = Math.min(
+          w - 16 * dpr,
+          Math.max(bw + padX * 2, maxLineW + padX * 2, minPanelForButtons),
+        );
+        const lineStep = Math.max(15 * dpr, Math.round(bodyPx * 1.28));
+        const panelH = padY + lines.length * lineStep + rowGap + btnH + padY;
+        let headerTop = Math.max(0, y - panelH - gapAboveHighlight);
+        if (headerTop + panelH > h - gapAboveHighlight) {
+          headerTop = Math.max(0, h - panelH - gapAboveHighlight);
+        }
+
+        ctx.fillStyle = "rgba(18, 22, 30, 0.94)";
+        ctx.fillRect(x, headerTop, panelW, panelH);
+
+        ctx.strokeStyle = "rgba(140, 120, 255, 0.4)";
+        ctx.lineWidth = 1 * dpr;
+        ctx.strokeRect(x + 0.5 * dpr, headerTop + 0.5 * dpr, panelW, panelH);
+
+        ctx.font = bodyFont;
+        ctx.fillStyle = "rgba(235, 238, 245, 0.96)";
+        let textY = headerTop + padY + Math.round(bodyPx * 0.88);
+        for (const ln of lines) {
+          ctx.fillText(ln, x + padX, textY);
+          textY += lineStep;
+        }
+
+        const btnY = headerTop + padY + lines.length * lineStep + rowGap;
+        const execX = x + padX;
+        const denyX = x + panelW - padX - btnW;
         const canClick = busyId === null;
-        ctx.fillStyle = canClick ? "rgba(61, 94, 255, 0.95)" : "rgba(80, 88, 110, 0.6)";
-        ctx.fillRect(ex, ey, execW, execH);
-        ctx.font = execFont;
+
+        ctx.fillStyle = canClick ? "rgba(55, 88, 220, 0.95)" : "rgba(70, 76, 96, 0.65)";
+        ctx.fillRect(execX, btnY, btnW, btnH);
+        ctx.font = smallFont;
         ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
-        ctx.fillText(busyId === b.id ? "…" : "Execute", ex + 10 * dpr, ey + 15 * dpr);
+        const btnLabelY = btnY + btnH - 6 * dpr;
+        ctx.fillText(busyId === b.id ? "…" : "Execute", execX + 8 * dpr, btnLabelY);
 
-        const suggMax = ex - pad * 2 - x;
-        ctx.font = suggFont;
-        ctx.fillStyle = "rgba(245, 247, 252, 0.98)";
-        let drawSuggest = suggestText;
-        while (drawSuggest.length > 4 && ctx.measureText(drawSuggest).width > suggMax) {
-          drawSuggest = `${drawSuggest.slice(0, -4)}…`;
+        ctx.fillStyle = canClick ? "rgba(55, 60, 72, 0.95)" : "rgba(55, 60, 72, 0.5)";
+        ctx.strokeStyle = canClick ? "rgba(200, 100, 100, 0.55)" : "rgba(120, 120, 120, 0.4)";
+        ctx.lineWidth = 1 * dpr;
+        ctx.fillRect(denyX, btnY, btnW, btnH);
+        ctx.strokeRect(denyX + 0.5 * dpr, btnY + 0.5 * dpr, btnW - 1 * dpr, btnH - 1 * dpr);
+        ctx.fillStyle = canClick ? "rgba(255, 200, 200, 0.95)" : "rgba(180, 180, 180, 0.7)";
+        ctx.fillText("Deny", denyX + 14 * dpr, btnLabelY);
+
+        nextHits.push(
+          {
+            id: b.id,
+            kind: "execute",
+            left: (execX / w) * 100,
+            top: (btnY / h) * 100,
+            width: (btnW / w) * 100,
+            height: (btnH / h) * 100,
+          },
+          {
+            id: b.id,
+            kind: "deny",
+            left: (denyX / w) * 100,
+            top: (btnY / h) * 100,
+            width: (btnW / w) * 100,
+            height: (btnH / h) * 100,
+          },
+        );
+      } else if (showReadChrome) {
+        const recShort = truncate(rec, 100);
+        ctx.font = smallFont;
+        const recW = rec ? ctx.measureText(recShort).width + padX * 2 : 0;
+        ctx.font = bodyFont;
+        const lw = labelLine ? ctx.measureText(labelLine).width + padX * 2 : 0;
+        const useW = Math.max(bw, lw, recW, 100 * dpr);
+        let readPanelH = padY;
+        if (labelLine) readPanelH += readBodyLine;
+        if (labelLine && rec) readPanelH += readLineGap;
+        if (rec) readPanelH += readSmallLine;
+        readPanelH += padY;
+        const panelH = readPanelH;
+        let headerTop = Math.max(0, y - panelH - gapAboveHighlight);
+        if (headerTop + panelH > h - gapAboveHighlight) {
+          headerTop = Math.max(0, h - panelH - gapAboveHighlight);
         }
-        ctx.fillText(drawSuggest, x + pad, ey + mainLineH - 3 * dpr);
+        ctx.fillStyle = "rgba(16, 20, 28, 0.82)";
+        ctx.fillRect(x, headerTop, useW, panelH);
+        ctx.strokeStyle = "rgba(110, 168, 255, 0.35)";
+        ctx.lineWidth = 1 * dpr;
+        ctx.strokeRect(x + 0.5 * dpr, headerTop + 0.5 * dpr, useW, panelH);
 
-        nextExecHits.push({
-          id: b.id,
-          left: (ex / w) * 100,
-          top: (ey / h) * 100,
-          width: (execW / w) * 100,
-          height: (execH / h) * 100,
-        });
-
-        ty = mainTop + mainRowH;
-        if (removesText) {
-          ty += 2 * dpr;
-          ctx.font = muteFont;
-          ctx.fillStyle = "rgba(160, 168, 190, 0.9)";
-          ctx.fillText(removesText, x + pad, ty + miniLineH - 2 * dpr);
-          ty += findRowH;
-        }
-      } else if (labelLine || rec) {
-        ty = Math.max(ty, headerTop + 6 * dpr);
+        let ty = headerTop + padY + Math.round(bodyPx * 0.88);
         if (labelLine) {
-          ctx.font = labelFont;
+          ctx.font = bodyFont;
           ctx.fillStyle = "rgba(240, 242, 248, 0.95)";
-          ctx.fillText(labelLine, x + pad, ty + lineH - 2 * dpr);
-          ty += lineH + gap * 0.5;
+          ctx.fillText(labelLine, x + padX, ty);
+          ty += readBodyLine;
         }
         if (rec) {
-          ctx.font = recFont;
+          if (labelLine) ty += readLineGap;
+          ctx.font = smallFont;
           ctx.fillStyle = "rgba(210, 205, 235, 0.9)";
-          ctx.fillText(recShort, x + pad, ty + lineH - 2 * dpr);
+          ctx.fillText(recShort, x + padX, ty);
         }
-        continue;
-      }
-
-      if (rec) {
-        ctx.font = recFont;
-        ctx.fillStyle = "rgba(210, 205, 235, 0.9)";
-        ty += 2 * dpr;
-        ctx.fillText(recShort, x + pad, ty + lineH - 2 * dpr);
       }
     }
 
-    setExecHits(nextExecHits);
+    setActionHits(nextHits);
   }, [payload, busyId]);
 
   return (
@@ -265,12 +361,12 @@ export function OverlayWindow() {
         style={{ touchAction: "none" }}
       />
       {payload?.interactive
-        ? execHits.map((h) => (
+        ? actionHits.map((h) => (
             <button
-              key={h.id}
+              key={`${h.id}-${h.kind}`}
               type="button"
-              className="overlay-exec-hit"
-              aria-label="Execute find and replace"
+              className={`overlay-action-hit overlay-action-hit--${h.kind}`}
+              aria-label={h.kind === "execute" ? "Apply suggestion" : "Dismiss suggestion"}
               style={{
                 left: `${h.left}%`,
                 top: `${h.top}%`,
@@ -282,7 +378,8 @@ export function OverlayWindow() {
                 e.preventDefault();
                 e.stopPropagation();
                 if (busyId !== null) return;
-                void runExecuteById(h.id);
+                if (h.kind === "execute") void runExecuteById(h.id);
+                else void runDenyById(h.id);
               }}
             />
           ))

@@ -33,8 +33,8 @@ pub fn chat(params: AiChatParams) -> Result<String, String> {
                 images_b64.push(base64::engine::general_purpose::STANDARD.encode(bytes));
             }
             for p in &params.extra_image_paths {
-                let bytes =
-                    std::fs::read(Path::new(p)).map_err(|e| format!("read extra_image_paths: {e}"))?;
+                let bytes = std::fs::read(Path::new(p))
+                    .map_err(|e| format!("read extra_image_paths: {e}"))?;
                 images_b64.push(base64::engine::general_purpose::STANDARD.encode(bytes));
             }
             gemini::chat(&params.messages, &images_b64)

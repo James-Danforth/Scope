@@ -58,30 +58,22 @@ body {
 .panel-track {
   position: absolute;
   right: 12px;
-  top: var(--shell-pad-t);
   bottom: calc(var(--shell-pad-b) + var(--orb-outer) + var(--orb-toolbar-gap));
   width: 48px;
   min-height: 0;
-  display: grid;
-  grid-template-rows: 0fr;
+  display: block;
   overflow: visible;
   z-index: 5;
   pointer-events: none;
-  transition: grid-template-rows var(--scope-anim-duration) var(--scope-anim-ease);
 }
 
 .panel-track[data-open="true"] {
-  grid-template-rows: 1fr;
   pointer-events: auto;
 }
 
 .panel-inner {
   min-height: 0;
-  /* Let toolbar radii / backdrop extend past the grid cell — `overflow: hidden` here was clipping the top */
   overflow: visible;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
 }
 
 .toolbar {
@@ -99,8 +91,10 @@ body {
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25) inset;
   backdrop-filter: blur(12px);
   flex-shrink: 0;
-  transform: translate3d(0, 8px, 0);
+  transform: translate3d(0, 14px, 0) scale(0.86);
+  transform-origin: 50% 100%;
   opacity: 0;
+  pointer-events: none;
   transition:
     transform var(--scope-anim-duration) var(--scope-anim-ease),
     opacity calc(var(--scope-anim-duration) * 0.85) ease-out;
@@ -109,6 +103,7 @@ body {
 .panel-track[data-open="true"] .toolbar {
   transform: translate3d(0, 0, 0);
   opacity: 1;
+  pointer-events: auto;
 }
 
 .tool {
@@ -223,27 +218,44 @@ body {
   filter: brightness(0.9) saturate(0.95);
 }
 
-/* --- Help / Macros: fixed geometry (no flex swap, no animation) --- */
+/* --- Help / Macros / Settings: centered modal inside the transparent Scope host --- */
 .side-sheet {
   position: absolute;
   z-index: 4;
-  left: 12px;
-  right: 70px;
-  top: var(--shell-pad-t);
-  bottom: var(--shell-pad-b);
+  left: 50%;
+  top: 50%;
+  width: min(780px, calc(100% - 176px));
+  height: min(720px, calc(100% - 96px));
+  min-width: 520px;
   min-height: 0;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  border-radius: 14px;
+  border-radius: 18px;
   background: rgba(22, 24, 30, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35) inset;
+  box-shadow:
+    0 28px 80px rgba(0, 0, 0, 0.45),
+    0 0 0 1px rgba(0, 0, 0, 0.35) inset;
   overflow: hidden;
   pointer-events: auto;
   /* Override `.shell { user-select: none }` so Help / Macros text and fields are copyable */
   user-select: text;
   -webkit-user-select: text;
+  transform: translate(-50%, -50%);
+  transform-origin: right bottom;
+  animation: modal-sheet-enter var(--scope-anim-duration) var(--scope-anim-ease) both;
+}
+
+@keyframes modal-sheet-enter {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 24px)) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 
 .sheet-head {
@@ -260,6 +272,14 @@ body {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+}
+
+.sheet-head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .sheet-close {
@@ -403,20 +423,80 @@ body {
 .macro-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
 }
 
 .macro-card {
-  padding: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.035)),
+    rgba(12, 14, 20, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+}
+
+.macro-card-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.macro-name-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  color: rgba(232, 234, 239, 0.58);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.macro-name-field input {
+  width: 100%;
+  box-sizing: border-box;
+  border: none;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 9px 10px;
+  background: rgba(255, 255, 255, 0.065);
+  color: #f2f4f8;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: normal;
+  text-transform: none;
+  outline: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.macro-name-field input:focus {
+  outline-color: rgba(110, 168, 255, 0.7);
+  background: rgba(255, 255, 255, 0.09);
 }
 
 .macro-card .macro-hint {
-  margin: -2px 0 8px;
+  margin: 10px 0 0;
   font-size: 11px;
   line-height: 1.35;
+}
+
+.macro-definition-field {
+  margin-bottom: 12px;
+}
+
+.macro-definition-field textarea {
+  min-height: 94px;
+}
+
+.macro-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+  margin-bottom: 12px;
 }
 
 .field {
@@ -446,10 +526,86 @@ body {
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(0, 0, 0, 0.35);
   resize: vertical;
+  outline: none;
+}
+
+.field input:focus,
+.field textarea:focus {
+  border-color: rgba(110, 168, 255, 0.65);
+  box-shadow: 0 0 0 2px rgba(110, 168, 255, 0.15);
 }
 
 .field textarea {
   min-height: 52px;
+}
+
+.mode-choice-group {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+  display: grid;
+  grid-column: span 2;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+}
+
+.mode-choice-group legend {
+  grid-column: 1 / -1;
+  margin: 0 0 4px;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: rgba(232, 234, 239, 0.55);
+}
+
+.mode-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  box-sizing: border-box;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.28);
+  color: rgba(232, 234, 239, 0.86);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.macro-hotkey-field {
+  grid-column: span 2;
+}
+
+.mode-choice:hover {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.mode-choice input {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(232, 234, 239, 0.55);
+  background: rgba(0, 0, 0, 0.32);
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.18);
+}
+
+.mode-choice input:checked {
+  border-color: #8fb9ff;
+  background:
+    radial-gradient(circle, #8fb9ff 0 42%, transparent 45%),
+    rgba(0, 0, 0, 0.32);
+}
+
+.mode-choice:has(input:checked) {
+  border-color: rgba(110, 168, 255, 0.38);
+  background: rgba(65, 92, 150, 0.18);
+  color: #f3f6ff;
 }
 
 .field input[type="checkbox"] {
@@ -461,14 +617,47 @@ body {
   accent-color: #3d5eff;
 }
 
-.field .macro-scroll-hint {
+.macro-toggle-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  margin: 2px 0 0;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  cursor: pointer;
+}
+
+.macro-toggle-row input {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: #3d5eff;
+}
+
+.macro-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.macro-toggle-title {
+  color: rgba(232, 234, 239, 0.9);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.macro-scroll-hint {
   text-transform: none;
   letter-spacing: normal;
   font-weight: 400;
   font-size: 11px;
   line-height: 1.4;
-  color: rgba(232, 234, 239, 0.45);
-  margin-top: 2px;
+  color: rgba(232, 234, 239, 0.55);
+  margin-top: 0;
 }
 
 .btn-primary,
@@ -503,10 +692,22 @@ body {
 }
 
 .btn-danger {
-  margin-top: 4px;
   background: rgba(180, 45, 55, 0.25);
   color: #ffb4b8;
   border-color: rgba(255, 100, 110, 0.25);
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.btn-danger:disabled {
+  cursor: default;
+  opacity: 0.48;
+  filter: none;
+}
+
+.btn-danger--compact {
+  padding: 7px 10px;
+  font-size: 11px;
 }
 
 .btn-danger:hover {
@@ -516,8 +717,22 @@ body {
 .sheet-actions {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+@media (max-width: 640px) {
+  .macro-card-head,
+  .macro-meta-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .btn-danger--compact {
+    justify-self: start;
+  }
 }
 
 .help-macro-preview {
@@ -590,6 +805,22 @@ body {
   cursor: pointer;
   pointer-events: auto;
   z-index: 6;
+}
+
+.overlay-action-hit {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 6;
+}
+
+.overlay-action-hit:disabled {
+  cursor: default;
 }
 
 .overlay-exec-hit:disabled {
@@ -985,6 +1216,10 @@ body {
   .toolbar {
     transform: none;
     opacity: 1;
+  }
+
+  .side-sheet {
+    animation: none;
   }
 
   .shell-open .orb {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AiChatParams, MacroDef, MacroMode } from "./types";
+import type { AiChatParams, MacroDef } from "./types";
 import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
 
@@ -25,17 +25,18 @@ function IconMenu() {
   );
 }
 
-function IconCapture() {
+function IconSettings() {
   return (
     <svg className="tool-icon" viewBox="0 0 24 24" aria-hidden="true">
       <path
         fill="none"
         stroke="currentColor"
         strokeWidth="1.75"
+        strokeLinecap="round"
         strokeLinejoin="round"
-        d="M7 10V8.5A1.5 1.5 0 018.5 7h1.7L11 5h2l.8 2h1.7A1.5 1.5 0 0117 8.5V10m-9 0h8a2 2 0 012 2v5a2 2 0 01-2 2H8a2 2 0 01-2-2v-5a2 2 0 012-2z"
+        d="M10.6 4.6h2.8l.5 2a6.4 6.4 0 011.6.7l1.8-1.1 2 2-1.1 1.8c.3.5.5 1 .7 1.6l2 .5v2.8l-2 .5a6.4 6.4 0 01-.7 1.6l1.1 1.8-2 2-1.8-1.1c-.5.3-1 .5-1.6.7l-.5 2h-2.8l-.5-2a6.4 6.4 0 01-1.6-.7l-1.8 1.1-2-2 1.1-1.8a6.4 6.4 0 01-.7-1.6l-2-.5v-2.8l2-.5c.2-.6.4-1.1.7-1.6L4.7 8.2l2-2 1.8 1.1c.5-.3 1-.5 1.6-.7l.5-2z"
       />
-      <circle cx="12" cy="14.5" r="2.2" fill="currentColor" />
+      <circle cx="12" cy="12" r="2.8" fill="none" stroke="currentColor" strokeWidth="1.75" />
     </svg>
   );
 }
@@ -44,9 +45,9 @@ function App() {
   const [open, setOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [macros, setMacros] = useState<MacroDef[]>([]);
   const [menuLoaded, setMenuLoaded] = useState(false);
-  const [captureBusy, setCaptureBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [capturesDir, setCapturesDir] = useState<string | null>(null);
   const [aiTestPrompt, setAiTestPrompt] = useState("Say hello in one short sentence.");
@@ -54,11 +55,13 @@ function App() {
   const [aiTestError, setAiTestError] = useState<string | null>(null);
   const [aiTestBusy, setAiTestBusy] = useState(false);
 
-  const dialogOpen = helpOpen || menuOpen;
+  const dialogOpen = helpOpen || menuOpen || settingsOpen;
 
   const orbRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
+  const menuBodyRef = useRef<HTMLDivElement>(null);
+  const scrollToNewMacroRef = useRef(false);
   useOverlayClickThrough(orbRef, panelRef, sheetRef, open, dialogOpen);
 
   useEffect(() => {
@@ -129,7 +132,19 @@ function App() {
   }, [menuOpen, menuLoaded, shortcutsKey]);
 
   useEffect(() => {
-    if (!helpOpen) {
+    if (!scrollToNewMacroRef.current) return;
+    scrollToNewMacroRef.current = false;
+    const body = menuBodyRef.current;
+    if (!body) return;
+
+    const frame = window.requestAnimationFrame(() => {
+      body.scrollTo({ top: body.scrollHeight, behavior: "smooth" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [macros.length]);
+
+  useEffect(() => {
+    if (!settingsOpen) {
       setCapturesDir(null);
       setAiTestReply(null);
       setAiTestError(null);
@@ -147,7 +162,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [helpOpen]);
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (!dialogOpen) return;
@@ -155,6 +170,7 @@ function App() {
       if (e.key === "Escape") {
         setHelpOpen(false);
         setMenuOpen(false);
+        setSettingsOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -180,6 +196,7 @@ function App() {
       typeof crypto !== "undefined" && "randomUUID" in crypto
         ? crypto.randomUUID()
         : `macro-${Date.now()}`;
+    scrollToNewMacroRef.current = true;
     setMacros((m) => [
       ...m,
       {
@@ -199,18 +216,6 @@ function App() {
 
   const patchMacro = (id: string, patch: Partial<Omit<MacroDef, "id">>) => {
     setMacros((m) => m.map((row) => (row.id === id ? { ...row, ...patch } : row)));
-  };
-
-  const runCapture = async () => {
-    setCaptureBusy(true);
-    setToast(null);
-    try {
-      await invoke("capture_primary_display");
-    } catch (e) {
-      setToast(String(e));
-    } finally {
-      setCaptureBusy(false);
-    }
   };
 
   const runAiTest = async () => {
@@ -251,12 +256,12 @@ function App() {
           </div>
           <div className="sheet-body sheet-scroll">
             <p>
-              Scope sits on your desktop as a small lens. Open the toolbar to capture your screen,
-              then (soon) send that context to an AI without leaving the app you are in.
+              Scope sits on your desktop as a small lens. Use the toolbar to open help, edit
+              macros, or check app settings without leaving the app you are in.
             </p>
             <p>
               <strong>Macros</strong> — In <strong>Menu</strong>, each row has a name, a definition
-              (what to ask), and a <strong>global hotkey</strong> (for example{" "}
+              (what to ask), and a mode. Set a <strong>global hotkey per macro</strong> (for example{" "}
               <kbd className="kbd-hint">ctrl</kbd>+<kbd className="kbd-hint">shift</kbd>+
               <kbd className="kbd-hint">m</kbd>). Pressing that chord captures the screen and sends
               guardrails + your text + PNG to <strong>Gemini</strong> (
@@ -266,9 +271,38 @@ function App() {
               consumer Gemini chat site.
             </p>
             <p>
-              <strong>Capture</strong> alone (toolbar camera) still saves{" "}
-              <code>{"capture-<timestamp>.png"}</code>; files older than one week are removed when
-              Scope starts.
+              <strong>Hotkeys</strong> — Empty hotkey = disabled. No two macros can share the same
+              chord. Spaces and capitals are okay; Scope normalizes them on save. Avoid{" "}
+              <code>ctrl+alt+…</code> on Windows (often eaten as AltGr).
+            </p>
+            <p>
+              <strong>Menu</strong> is where you edit macros. <strong>Settings</strong> shows app
+              paths and diagnostics such as the model test.
+            </p>
+          </div>
+        </aside>
+      ) : null}
+
+      {settingsOpen ? (
+        <aside
+          ref={sheetRef}
+          className="side-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-title"
+        >
+          <div className="sheet-head">
+            <h2 id="settings-title" className="sheet-title">
+              Settings
+            </h2>
+            <button type="button" className="sheet-close" onClick={() => setSettingsOpen(false)}>
+              Close
+            </button>
+          </div>
+          <div className="sheet-body sheet-scroll">
+            <p className="sheet-lead">
+              Configure and verify Scope’s local setup. Changes to <code>src-tauri/.env</code>{" "}
+              require restarting the app.
             </p>
             <p className="help-path">
               <strong>Capture folder</strong>
@@ -277,11 +311,6 @@ function App() {
               ) : (
                 <span className="sheet-muted"> Loading…</span>
               )}
-            </p>
-            <p>
-              <strong>Menu</strong> is where you edit macros. Use <strong>Save</strong> after
-              changes so hotkeys and definitions are written to your Scope app data folder and
-              stay after reboot.
             </p>
             <div className="ai-test-block">
               <p className="ai-test-lead">
@@ -333,66 +362,101 @@ function App() {
             <h2 id="menu-title" className="sheet-title">
               Macros
             </h2>
-            <button type="button" className="sheet-close" onClick={() => setMenuOpen(false)}>
-              Close
-            </button>
+            <div className="sheet-head-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={!menuLoaded}
+                onClick={() => addMacro()}
+              >
+                Add Macro
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!menuLoaded}
+                onClick={() => void saveMacrosDisk(macros)}
+              >
+                Save
+              </button>
+              <button type="button" className="sheet-close" onClick={() => setMenuOpen(false)}>
+                Close
+              </button>
+            </div>
           </div>
-          <div className="sheet-body sheet-scroll">
+          <div ref={menuBodyRef} className="sheet-body sheet-scroll">
             {!menuLoaded ? (
               <p className="sheet-muted">Loading…</p>
             ) : (
               <>
-                <p className="sheet-lead">
-                  Set a <strong>global hotkey per macro</strong> (lowercase, e.g.{" "}
-                  <code>ctrl+shift+m</code>). <strong>Save</strong> writes <code>macros.json</code> and
-                  re-registers shortcuts until you quit. Needs <code>GEMINI_API_KEY</code> in{" "}
-                  <code>src-tauri/.env</code>.
-                </p>
                 <div className="macro-list">
                   {macros.map((m) => (
                     <div key={m.id} className="macro-card">
-                      <label className="field">
-                        <span>Name</span>
-                        <input
-                          value={m.name}
-                          onChange={(e) => patchMacro(m.id, { name: e.target.value })}
-                        />
-                      </label>
-                      <label className="field">
-                        <span>Definition</span>
+                      <div className="macro-card-head">
+                        <label className="macro-name-field">
+                          <span>Macro name</span>
+                          <input
+                            value={m.name}
+                            placeholder="Name this macro"
+                            onChange={(e) => patchMacro(m.id, { name: e.target.value })}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-danger btn-danger--compact"
+                          onClick={() => removeMacro(m.id)}
+                        >
+                          Remove
+                        </button>
+                      </div>
+
+                      <label className="field macro-definition-field">
+                        <span>Instructions</span>
                         <textarea
-                          rows={3}
+                          rows={4}
                           value={m.description}
                           placeholder="What the model should do with the screenshot…"
                           onChange={(e) => patchMacro(m.id, { description: e.target.value })}
                         />
                       </label>
-                      <label className="field">
-                        <span>Mode</span>
-                        <select
-                          value={m.mode ?? "read"}
-                          onChange={(e) =>
-                            patchMacro(m.id, { mode: e.target.value as MacroMode })
-                          }
-                        >
-                          <option value="read">Read (capture + highlight)</option>
-                          <option value="editSuggestion">
-                            Edit suggestion (find/replace on the overlay)
-                          </option>
-                        </select>
-                      </label>
-                      <label className="field">
-                        <span>Hotkey</span>
-                        <input
-                          value={m.shortcut}
-                          placeholder="ctrl+shift+m"
-                          spellCheck={false}
-                          autoCapitalize="off"
-                          onChange={(e) => patchMacro(m.id, { shortcut: e.target.value })}
-                        />
-                      </label>
-                      <label className="field macro-scroll-row">
-                        <span>Scroll capture</span>
+
+                      <div className="macro-meta-grid">
+                        <fieldset className="mode-choice-group">
+                          <legend>Mode</legend>
+                          <label className="mode-choice">
+                            <input
+                              type="radio"
+                              name={`mode-${m.id}`}
+                              value="read"
+                              checked={(m.mode ?? "read") === "read"}
+                              onChange={() => patchMacro(m.id, { mode: "read" })}
+                            />
+                            <span>Read Only Mode</span>
+                          </label>
+                          <label className="mode-choice">
+                            <input
+                              type="radio"
+                              name={`mode-${m.id}`}
+                              value="editSuggestion"
+                              checked={m.mode === "editSuggestion"}
+                              onChange={() => patchMacro(m.id, { mode: "editSuggestion" })}
+                            />
+                            <span>Edit Mode</span>
+                          </label>
+                        </fieldset>
+                        <label className="field macro-hotkey-field">
+                          <span>Hotkey</span>
+                          <input
+                            value={m.shortcut}
+                            placeholder="Ctrl + Shift + M"
+                            spellCheck={false}
+                            autoCapitalize="off"
+                            onChange={(e) => patchMacro(m.id, { shortcut: e.target.value })}
+                          />
+                        </label>
+                      </div>
+
+                      <label className="macro-toggle-row">
                         <input
                           type="checkbox"
                           checked={m.scrollCapture === true}
@@ -400,31 +464,15 @@ function App() {
                             patchMacro(m.id, { scrollCapture: e.target.checked })
                           }
                         />
-                        <span className="sheet-muted macro-scroll-hint">
-                          Windows: capture multiple vertical slices (wheel) for long documents. Edit / read overlays use one step per slice (legacy `sliceIndex` on boxes, or anchors resolved per PNG). After capture the view rewinds to slice 0; Shift+Enter or finishing a step scrolls down one slice for the next highlights.
+                        <span className="macro-toggle-copy">
+                          <span className="macro-toggle-title">Scroll capture</span>
+                          <span className="sheet-muted macro-scroll-hint">
+                            Captures long pages as multiple vertical slices.
+                          </span>
                         </span>
                       </label>
-                      <p className="sheet-muted macro-hint">
-                        Empty hotkey = disabled. No two macros can share the same chord. Avoid{" "}
-                        <code>ctrl+alt+…</code> on Windows (often eaten as AltGr).
-                      </p>
-                      <button type="button" className="btn-danger" onClick={() => removeMacro(m.id)}>
-                        Remove
-                      </button>
                     </div>
                   ))}
-                </div>
-                <div className="sheet-actions">
-                  <button type="button" className="btn-secondary" onClick={() => addMacro()}>
-                    Add macro
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => void saveMacrosDisk(macros)}
-                  >
-                    Save
-                  </button>
                 </div>
               </>
             )}
@@ -447,6 +495,7 @@ function App() {
               aria-label="Help"
               onClick={() => {
                 setMenuOpen(false);
+                setSettingsOpen(false);
                 setHelpOpen(true);
               }}
             >
@@ -459,6 +508,7 @@ function App() {
               aria-label="Menu"
               onClick={() => {
                 setHelpOpen(false);
+                setSettingsOpen(false);
                 setMenuOpen(true);
               }}
             >
@@ -466,13 +516,16 @@ function App() {
             </button>
             <button
               type="button"
-              className="tool tool-muted"
-              title="Capture"
-              aria-label="Capture"
-              disabled={captureBusy}
-              onClick={() => void runCapture()}
+              className="tool"
+              title="Settings"
+              aria-label="Settings"
+              onClick={() => {
+                setHelpOpen(false);
+                setMenuOpen(false);
+                setSettingsOpen(true);
+              }}
             >
-              <IconCapture />
+              <IconSettings />
             </button>
           </div>
         </div>

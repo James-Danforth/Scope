@@ -59,7 +59,10 @@ pub fn chat(messages: &[AiMessage]) -> Result<String, String> {
     }
 
     let parsed: ChatResponse = serde_json::from_str(&text).map_err(|e| {
-        format!("Failed to parse chat response: {e}. Body: {}", text.chars().take(500).collect::<String>())
+        format!(
+            "Failed to parse chat response: {e}. Body: {}",
+            text.chars().take(500).collect::<String>()
+        )
     })?;
 
     parsed

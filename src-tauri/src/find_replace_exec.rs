@@ -60,7 +60,10 @@ impl EditStopwatch {
         let now = Instant::now();
         let delta = now.duration_since(self.last).as_millis();
         let total = now.duration_since(self.start).as_millis();
-        eprintln!("[scope:edit] {:<44} +{:>5}ms   total {:>6}ms", label, delta, total);
+        eprintln!(
+            "[scope:edit] {:<44} +{:>5}ms   total {:>6}ms",
+            label, delta, total
+        );
         self.last = now;
     }
 }
@@ -155,10 +158,7 @@ impl Drop for ModifierReleaseGuard {
 fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if n as usize != inputs.len() {
-        return Err(format!(
-            "SendInput sent {n} of {} key events",
-            inputs.len()
-        ));
+        return Err(format!("SendInput sent {n} of {} key events", inputs.len()));
     }
     Ok(())
 }
@@ -185,7 +185,11 @@ fn replace_for_clipboard(replace: &str) -> String {
     if replace.is_empty() {
         return String::new();
     }
-    if replace.chars().next_back().is_some_and(|c| c.is_whitespace()) {
+    if replace
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_whitespace())
+    {
         replace.to_string()
     } else {
         format!("{replace} ")
@@ -206,9 +210,8 @@ fn mouse_click_left(screen_x: i32, screen_y: i32) -> Result<(), String> {
     unsafe {
         let mut prev = POINT::default();
         let _ = GetCursorPos(&mut prev);
-        SetCursorPos(screen_x, screen_y).map_err(|e| {
-            format!("SetCursorPos({screen_x},{screen_y}): {e} — click failed")
-        })?;
+        SetCursorPos(screen_x, screen_y)
+            .map_err(|e| format!("SetCursorPos({screen_x},{screen_y}): {e} — click failed"))?;
         let down = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -261,7 +264,11 @@ fn shift_select_right_n_fast(n: usize) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn shift_select_right_n_chunked(n: usize, chunk: usize, between_chunks_ms: u64) -> Result<(), String> {
+fn shift_select_right_n_chunked(
+    n: usize,
+    chunk: usize,
+    between_chunks_ms: u64,
+) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
@@ -388,7 +395,9 @@ pub fn execute_overlay_suggestion(
         }
         let fg = SetForegroundWindow(hwnd);
         if edit_debug_enabled() && !fg.as_bool() {
-            edit_debug_line("warning: SetForegroundWindow returned false (focus may not have changed)");
+            edit_debug_line(
+                "warning: SetForegroundWindow returned false (focus may not have changed)",
+            );
         }
     }
     sw.step("SetForegroundWindow");
@@ -425,7 +434,9 @@ pub fn execute_overlay_suggestion(
             .and_then(|s| s.parse().ok())
             .unwrap_or(12u64);
         thread::sleep(Duration::from_millis(after_pre_left));
-        sw.step(&format!("pre_select Left x{pre_left} + sleep {after_pre_left}ms"));
+        sw.step(&format!(
+            "pre_select Left x{pre_left} + sleep {after_pre_left}ms"
+        ));
     }
 
     if between_key_ms > 0 {
