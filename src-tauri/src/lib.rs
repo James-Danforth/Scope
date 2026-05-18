@@ -2,7 +2,7 @@ mod ai;
 mod automation;
 #[cfg(windows)]
 mod find_replace_exec;
-mod macro_prompt;
+mod macro_pipeline;
 mod scroll_capture;
 mod text_locate;
 
@@ -32,7 +32,8 @@ use windows::Win32::{
         DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD, SRCCOPY,
     },
     UI::WindowsAndMessaging::{
-        GetClientRect, GetForegroundWindow, GetWindow, SetForegroundWindow, GW_HWNDNEXT,
+        GetClientRect, GetForegroundWindow, GetWindow, IsIconic, IsWindow, SetForegroundWindow,
+        GW_HWNDNEXT,
     },
 };
 
@@ -154,7 +155,7 @@ fn place_scope_host_window(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-fn scope_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn scope_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let base = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     Ok(base.join("Scope"))
 }
@@ -229,52 +230,6 @@ pub struct ModelVisionResponse {
     #[serde(default)]
     /// Legacy: model-supplied pixel boxes; used only when the model omits `anchors`.
     pub boxes: Vec<ModelBox>,
-}
-
-/// Text for the macro-result panel: prefer `summary`, then per-anchor/box `recommendation` prose
-/// (models often put explanations there while leaving `summary` empty or token-short).
-fn macro_flow_reply_text(parsed: &ModelVisionResponse, n_boxes: usize) -> String {
-    let summary = parsed.summary.trim();
-    let mut extras: Vec<String> = Vec::new();
-    for a in &parsed.anchors {
-        let s = a.recommendation.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if !extras.iter().any(|e: &String| e == s) {
-            extras.push(s.to_string());
-        }
-    }
-    for b in &parsed.boxes {
-        let s = b.recommendation.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if !extras.iter().any(|e: &String| e == s) {
-            extras.push(s.to_string());
-        }
-    }
-    let joined = extras.join("\n\n");
-
-    match (summary.is_empty(), joined.is_empty()) {
-        (false, false) => {
-            let s = summary.to_string();
-            if s.contains(joined.as_str()) {
-                s
-            } else {
-                format!("{s}\n\n{joined}")
-            }
-        }
-        (false, true) => summary.to_string(),
-        (true, false) => joined,
-        (true, true) => {
-            if n_boxes == 0 {
-                "Model returned JSON with no summary or per-item notes.".to_string()
-            } else {
-                format!("{n_boxes} highlight(s).")
-            }
-        }
-    }
 }
 
 fn resolve_highlight_boxes(
@@ -433,8 +388,8 @@ fn assign_anchors_to_slices(
         }
         if !placed[ai] {
             eprintln!(
-                "scope: anchor not found in any scroll slice: {:?}",
-                anchor.text
+                "scope: anchor not found on any capture PNG (OCR miss — use a shorter literal phrase visible in the image, not summary text): {:?}",
+                anchor.text.chars().take(80).collect::<String>()
             );
         }
     }
@@ -585,6 +540,56 @@ fn hwnd_client_rect_on_screen(hwnd: HWND) -> Result<(i32, i32, u32, u32), String
 
         Ok((tl.x, tl.y, width, height))
     }
+}
+
+/// HWND to aim wheel events at: prefer the macro's saved document, else foreground, with retries.
+#[cfg(windows)]
+pub(crate) fn resolve_wheel_target_hwnd(stored_hwnd: Option<isize>) -> Result<HWND, String> {
+    let focus_settle_ms: u64 = std::env::var("SCOPE_SCROLL_FOCUS_SETTLE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80);
+
+    let hwnd_usable = |hwnd: HWND| -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return false;
+            }
+            if IsIconic(hwnd).as_bool() {
+                return false;
+            }
+        }
+        hwnd_client_rect_on_screen(hwnd).is_ok()
+    };
+
+    for attempt in 0..3u32 {
+        if let Some(raw) = stored_hwnd.filter(|&p| p != 0) {
+            let h = HWND(raw as *mut _);
+            unsafe {
+                let _ = SetForegroundWindow(h);
+            }
+            std::thread::sleep(Duration::from_millis(focus_settle_ms));
+            if hwnd_usable(h) {
+                return Ok(h);
+            }
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if hwnd_usable(fg) {
+                return Ok(fg);
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Err(
+        "No window with a visible client area to scroll — click the document, then try Shift+Enter again."
+            .into(),
+    )
 }
 
 /// Synchronous BitBlt of `(left, top, width, height)` into a top-down RGBA buffer (PNG-ready
@@ -902,7 +907,14 @@ fn register_overlay_step_shortcut(app: &AppHandle) -> Result<(), String> {
     gs.on_shortcut(chord, move |app, _, ev| {
         if ev.state == ShortcutState::Pressed {
             let app = app.clone();
-            std::thread::spawn(move || overlay_shift_enter(&app));
+            std::thread::spawn(move || {
+                // During scroll capture, Shift+Enter means "stop capturing" — not overlay step.
+                if scroll_capture::scroll_capture_in_progress() {
+                    scroll_capture::cancel_scroll_capture_from_user();
+                    return;
+                }
+                overlay_shift_enter(&app);
+            });
         }
     })
     .map_err(|e| format!("register `{chord}` (overlay advance): {e}"))?;
@@ -1344,13 +1356,16 @@ fn overlay_shift_enter(app: &AppHandle) {
 
     #[cfg(windows)]
     {
+        if let Some(t) = app.try_state::<MacroTargetHwnd>() {
+            refocus_macro_document(&t);
+        }
         if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
             let _ = w.hide();
         }
         let overlay_hide_ms: u64 = std::env::var("SCOPE_OVERLAY_HIDE_BEFORE_SCROLL_MS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(70);
+            .unwrap_or(120);
         std::thread::sleep(Duration::from_millis(overlay_hide_ms));
     }
 
@@ -1360,7 +1375,8 @@ fn overlay_shift_enter(app: &AppHandle) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("scope: overlay scroll to next slice: {e}");
-                a.target_slice
+                // Do not advance viewport when scroll failed — highlights would be on the wrong slice.
+                a.current_viewport
             }
         };
 
@@ -1562,18 +1578,29 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             slices_opt
         {
             let slice_count = slices.len();
-            let (path, meta) = &slices[0];
-            let extra_image_paths: Vec<String> = slices[1..]
-                .iter()
-                .map(|(p, _)| p.to_string_lossy().into_owned())
-                .collect();
-            let image_path = Some(path.to_string_lossy().into_owned());
-            let prompt_sent = macro_prompt::full_prompt_for_log(
-                &m,
-                Some((meta.image_width, meta.image_height)),
-                Some(slice_count),
-            );
+            let (_path, meta) = &slices[0];
+            let pipeline = match macro_pipeline::PreparedPipeline::prepare(&app, m.clone(), slices.clone())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let payload = MacroFlowResult {
+                        macro_name: m.name.clone(),
+                        prompt_sent: String::new(),
+                        reply: format!("Pipeline prepare failed: {e}"),
+                        capture_ok: true,
+                        capture_error: None,
+                        macro_mode: m.mode,
+                        edit_targets: None,
+                    };
+                    let _ = show_macro_result_window(&app, payload);
+                    return;
+                }
+            };
+            let prompt_sent = pipeline.prompt_log().to_string();
             let use_mock_boxes = env_flag("SCOPE_MOCK_BOXES");
+            if use_mock_boxes && mock_return_logging_enabled() {
+                eprintln!("scope[pipeline]: mock mode — prompts prepared, skipping Gemini");
+            }
 
             let raw = if use_mock_boxes {
                 if m.mode == MacroMode::EditSuggestion {
@@ -1736,28 +1763,17 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                     .unwrap_or_else(|_| "{\"summary\":\"Mock highlights\",\"anchors\":[],\"boxes\":[]}".into())
                 }
             } else {
-                let params = AiChatParams {
-                    provider: Some("gemini".into()),
-                    messages: macro_prompt::build_macro_flow_messages(
-                        &m,
-                        Some((meta.image_width, meta.image_height)),
-                        Some(slice_count),
-                    ),
-                    image_path,
-                    extra_image_paths,
-                };
+                let params = pipeline.ai_chat_params(Some("gemini".into()));
                 match ai::chat(params) {
                     Ok(text) => text,
                     Err(e) => format!("Error: {e}"),
                 }
             };
 
-            // Parse JSON: text anchors (→ OCR boxes) and/or legacy pixel boxes; multi-slice → per-step highlights.
-            match serde_json::from_str::<ModelVisionResponse>(&raw) {
-                Ok(parsed) => {
-                    // Log just the anchors so it's obvious what the model claimed vs. what the overlay
-                    // ends up showing — easiest signal for "is this a model mistake or an OCR /
-                    // scroll bug?" Gated on `SCOPE_MOCK_RETURN` so the dev terminal stays quiet by default.
+            // Postprocess: sanitize fences, parse JSON, normalize anchors (OCR uses full-res `slices`).
+            match macro_pipeline::postprocess_model_response(&raw, m.mode, slice_count) {
+                Ok(postprocessed) => {
+                    let parsed = postprocessed.parsed;
                     if mock_return_logging_enabled() {
                         if parsed.anchors.is_empty() {
                             eprintln!("scope[ai]: 0 anchors (summary: {})", parsed.summary.trim());
@@ -1777,8 +1793,7 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                     }
                     let (step_metas, overlay_steps, step_slice_indices) =
                         resolve_highlight_boxes_for_slices(&slices, &parsed);
-                    let n_boxes = overlay_step_box_count(&overlay_steps);
-                    let reply = macro_flow_reply_text(&parsed, n_boxes);
+                    let reply = postprocessed.reply_text;
                     let meta_first = step_metas.first().cloned();
                     let edit_targets_opt = if m.mode == MacroMode::EditSuggestion {
                         Some(
@@ -1807,13 +1822,15 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 }
                 Err(parse_err) => {
                     if mock_return_logging_enabled() {
+                        let sanitized = macro_pipeline::sanitize_model_text(&raw);
                         eprintln!(
-                            "scope[ai]: JSON parse failed ({parse_err}); raw response:\n{raw}"
+                            "scope[ai]: postprocess failed ({parse_err}); sanitized response:\n{sanitized}"
                         );
                     }
                     (prompt_sent, raw, None, Some(meta.clone()), None)
                 }
             }
+            // `pipeline` dropped here — temp model-prepared images cleaned up.
         } else {
             let err = capture_error
                 .clone()
@@ -2563,7 +2580,7 @@ mod overlay_slice_tests {
             boxes: vec![],
         };
         assert_eq!(
-            super::macro_flow_reply_text(&parsed, 1),
+            macro_pipeline::macro_flow_reply_text(&parsed, 1),
             "Chrome and VS Code are visible in the dock."
         );
     }
@@ -2582,7 +2599,7 @@ mod overlay_slice_tests {
             }],
             boxes: vec![],
         };
-        let r = super::macro_flow_reply_text(&parsed, 1);
+        let r = macro_pipeline::macro_flow_reply_text(&parsed, 1);
         assert!(r.starts_with("Two apps stand out."));
         assert!(r.contains("Details about onboarding."));
     }

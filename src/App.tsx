@@ -266,9 +266,96 @@ function App() {
               <code>ctrl+alt+…</code> on Windows (often eaten as AltGr).
             </p>
             <p>
+              <strong>Shift+Enter</strong> — While Scope is <em>scrolling to capture</em> a long page,
+              this stops capture early. After highlights appear, the same chord advances to the next
+              highlight group and scrolls the document to that slice (last step dismisses).
+            </p>
+            <p>
               <strong>Menu</strong> is where you edit macros. <strong>Settings</strong> shows app
               paths and diagnostics such as the model test.
             </p>
+
+            <section className="help-guide" aria-labelledby="help-prompts-title">
+              <h3 id="help-prompts-title" className="help-guide-title">
+                Writing good macro instructions
+              </h3>
+              <p>
+                The <strong>Instructions</strong> field in Menu is the Task you send to the model
+                with each capture. Clear instructions matter more than the macro name. Scope adds
+                system rules for JSON output and for <strong>Read</strong> vs <strong>Edit</strong>{" "}
+                mode — your text should say <em>what</em> you want, not how to format JSON.
+              </p>
+
+              <h4 className="help-guide-subtitle">Read mode</h4>
+              <p>Use when you want explanations, summaries, or highlights — no automatic typing.</p>
+              <ul className="help-guide-list">
+                <li>
+                  Say what to focus on: “the email draft in the composer,” “the error dialog,” “the
+                  selected paragraph.”
+                </li>
+                <li>
+                  Say how many highlights if it matters: “flag exactly two unclear sentences,” “top
+                  three risks.”
+                </li>
+                <li>
+                  Say what to ignore: “ignore the inbox list,” “ignore the IDE sidebar.”
+                </li>
+              </ul>
+              <p className="help-example-label">Strong example</p>
+              <pre className="help-example help-example--good">
+                {`Summarize the visible Google Doc in 3 sentences. Highlight the title and one sentence that states the main claim. Ignore the menu bar and comments sidebar.`}
+              </pre>
+              <p className="help-example-label">Weak example</p>
+              <pre className="help-example help-example--weak">
+                {`Analyze this.`}
+              </pre>
+
+              <h4 className="help-guide-subtitle">Edit mode</h4>
+              <p>
+                Use when you want typo fixes or rewrites you can <strong>Execute</strong> after
+                reviewing suggestions. The model must quote text exactly as it appears on screen.
+              </p>
+              <ul className="help-guide-list">
+                <li>
+                  Name the kind of edit: proofread, fix placeholders, tighten tone, replace
+                  bracketed markers.
+                </li>
+                <li>
+                  Limit scope: “document body only,” “subject line only,” “do not change
+                  signatures.”
+                </li>
+                <li>
+                  For long pages, turn on <strong>Scroll capture</strong> and mention the long
+                  document so the model uses all slices.
+                </li>
+              </ul>
+              <p className="help-example-label">Strong example</p>
+              <pre className="help-example help-example--good">
+                {`Proofread the visible document body for typos and grammar. Fix bracketed placeholders like [Replace this]. Do not edit headers, footers, or UI chrome.`}
+              </pre>
+              <p className="help-example-label">Weak example</p>
+              <pre className="help-example help-example--weak">
+                {`Make it better.`}
+              </pre>
+
+              <h4 className="help-guide-subtitle">Quick checklist</h4>
+              <ul className="help-guide-list">
+                <li>
+                  <strong>Specific</strong> — what region, what outcome, what to skip.
+                </li>
+                <li>
+                  <strong>Bounded</strong> — how many items or how deep (short summary vs detailed).
+                </li>
+                <li>
+                  <strong>Visible</strong> — only ask about text or UI that is on screen (scroll or
+                  resize first if needed).
+                </li>
+                <li>
+                  <strong>Plain language</strong> — no JSON field names required; Scope handles the
+                  response format.
+                </li>
+              </ul>
+            </section>
           </div>
         </aside>
       ) : null}
@@ -405,7 +492,7 @@ function App() {
                         <textarea
                           rows={4}
                           value={m.description}
-                          placeholder="What the model should do with the screenshot…"
+                          placeholder="What to do with the capture — see Help → Writing good macro instructions"
                           onChange={(e) => patchMacro(m.id, { description: e.target.value })}
                         />
                       </label>

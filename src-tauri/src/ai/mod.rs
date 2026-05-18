@@ -26,16 +26,22 @@ pub fn chat(params: AiChatParams) -> Result<String, String> {
         AiProviderId::OpenAiCompat => openai_compat::chat(&params.messages),
         AiProviderId::Anthropic => anthropic::chat(&params.messages),
         AiProviderId::Gemini => {
-            let mut images_b64: Vec<String> = Vec::new();
+            let mut images_b64: Vec<(&str, String)> = Vec::new();
             if let Some(ref p) = params.image_path {
                 let bytes =
                     std::fs::read(Path::new(p)).map_err(|e| format!("read image_path: {e}"))?;
-                images_b64.push(base64::engine::general_purpose::STANDARD.encode(bytes));
+                images_b64.push((
+                    p.as_str(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ));
             }
             for p in &params.extra_image_paths {
                 let bytes = std::fs::read(Path::new(p))
                     .map_err(|e| format!("read extra_image_paths: {e}"))?;
-                images_b64.push(base64::engine::general_purpose::STANDARD.encode(bytes));
+                images_b64.push((
+                    p.as_str(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ));
             }
             gemini::chat(&params.messages, &images_b64)
         }

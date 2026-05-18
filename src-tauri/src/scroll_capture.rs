@@ -10,10 +10,10 @@ use tauri::AppHandle;
 
 use crate::CaptureMeta;
 #[cfg(windows)]
-use crate::{capture_rect_to_rgba, hwnd_client_rect_on_screen, next_capture_png_path};
+use crate::{capture_rect_to_rgba, hwnd_client_rect_on_screen, next_capture_png_path, resolve_wheel_target_hwnd};
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::POINT;
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -26,6 +26,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static SCROLL_CAPTURE_CANCELLED: AtomicBool = AtomicBool::new(false);
+static SCROLL_CAPTURE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// True while [`capture_scroll_slices`] is running (overlay Shift+Enter should cancel, not advance).
+pub fn scroll_capture_in_progress() -> bool {
+    SCROLL_CAPTURE_IN_PROGRESS.load(Ordering::SeqCst)
+}
+
+/// User pressed Shift+Enter during an active scroll capture — stop taking slices.
+pub fn cancel_scroll_capture_from_user() {
+    SCROLL_CAPTURE_CANCELLED.store(true, Ordering::SeqCst);
+}
 
 fn request_scroll_capture_cancel() {
     SCROLL_CAPTURE_CANCELLED.store(true, Ordering::SeqCst);
@@ -288,11 +299,21 @@ fn send_wheel_notches_at_screen_point(
 /// Scroll the foreground window with the mouse wheel and capture the client area until the image
 /// stops changing, `max_slices` is reached, or the foreground `HWND` changes.
 #[cfg(windows)]
+struct ScrollCaptureGuard;
+
+impl Drop for ScrollCaptureGuard {
+    fn drop(&mut self) {
+        SCROLL_CAPTURE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn capture_scroll_slices(
     app: &AppHandle,
     max_slices: usize,
 ) -> Result<Vec<(std::path::PathBuf, CaptureMeta)>, String> {
     reset_scroll_capture_cancel();
+    SCROLL_CAPTURE_IN_PROGRESS.store(true, Ordering::SeqCst);
+    let _capture_guard = ScrollCaptureGuard;
     if max_slices == 0 {
         return Err("max_slices must be > 0".into());
     }
@@ -456,15 +477,7 @@ fn slice_scroll_env() -> (usize, u64, Option<i32>, u64) {
 /// individual wheel events still gives apps a moment to digest each notch; bursting like this is
 /// what the original capture loop also does for the per-slice step (one `send_wheel_notches_…`
 /// call with `notches_per_slice` events).
-#[cfg(windows)]
-fn hwnd_for_slice_scroll(hwnd_override: Option<isize>) -> Option<HWND> {
-    hwnd_override.filter(|&p| p != 0).map(|p| HWND(p as *mut _))
-}
-
-/// `hwnd_override`: when set, that window is brought to the foreground and wheel events are aimed at
-/// its **client rect center**. Use this for overlay-driven navigation so a topmost overlay does not
-/// intercept [`SendInput`](windows::Win32::UI::Input::KeyboardAndMouse::SendInput) wheel delivery
-/// (the cursor hits the window under the point, not necessarily the focused window).
+/// `hwnd_override`: macro document HWND when known; resolved with retries via [`resolve_wheel_target_hwnd`].
 #[cfg(windows)]
 fn scroll_n_slices(
     direction: i32,
@@ -487,40 +500,17 @@ fn scroll_n_slices(
     // navigation silently fails. Same hazard for any Ctrl-held trigger (becomes zoom).
     wait_for_modifier_release(modifier_release_timeout_ms);
 
-    let focus_settle_ms: u64 = std::env::var("SCOPE_SCROLL_FOCUS_SETTLE_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(80);
+    let target = resolve_wheel_target_hwnd(hwnd_override)?;
+    let (wl, wt, ww, wh) = hwnd_client_rect_on_screen(target)?;
+    let cx = wl + (ww as i32 / 2);
+    let cy = wt + (wh as i32 / 2);
 
-    unsafe {
-        let target = match hwnd_for_slice_scroll(hwnd_override) {
-            Some(h) => {
-                let _ = SetForegroundWindow(h);
-                std::thread::sleep(Duration::from_millis(focus_settle_ms));
-                h
-            }
-            None => {
-                let fg = GetForegroundWindow();
-                if fg.0.is_null() {
-                    return Err("No foreground window".into());
-                }
-                fg
-            }
-        };
-        if target.0.is_null() {
-            return Err("No foreground window".into());
+    if let Some(total) = wheel_delta_override {
+        for _ in 0..slice_count {
+            send_wheel_notches_at_screen_point(cx, cy, total * direction.signum(), 1, 0)?;
         }
-        let (wl, wt, ww, wh) = hwnd_client_rect_on_screen(target)?;
-        let cx = wl + (ww as i32 / 2);
-        let cy = wt + (wh as i32 / 2);
-
-        if let Some(total) = wheel_delta_override {
-            for _ in 0..slice_count {
-                send_wheel_notches_at_screen_point(cx, cy, total * direction.signum(), 1, 0)?;
-            }
-        } else {
-            send_wheel_notches_at_screen_point(cx, cy, direction, total_notches, inter_notch_ms)?;
-        }
+    } else {
+        send_wheel_notches_at_screen_point(cx, cy, direction, total_notches, inter_notch_ms)?;
     }
 
     // Single settle, grows slightly with stride count but capped — bigger jumps need a moment more
