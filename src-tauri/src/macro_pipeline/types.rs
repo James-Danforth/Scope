@@ -8,9 +8,12 @@ use crate::ModelVisionResponse;
 #[derive(Debug, Clone)]
 pub struct PreparedMacro {
     pub def: crate::MacroDef,
+    /// Total PNG captures (scroll slices or single shot).
     pub slice_count: usize,
-    /// Dimensions of the first slice (model images may be downscaled).
+    /// Dimensions of the first capture (model images may be cropped/downscaled).
     pub screenshot_px: (u32, u32),
+    /// Which capture indices (0-based) are attached to the vision API, in order.
+    pub attached_capture_indices: Vec<u32>,
 }
 
 /// Path to an image encoded for the vision API (JPEG downscale or PNG passthrough).
@@ -24,6 +27,9 @@ pub struct PreparedImages {
     pub model_slices: Vec<ModelImageSlice>,
     /// Temp files under `captures/model-prepared/` — removed on [`PreparedPipeline::cleanup`].
     pub temp_paths: Vec<PathBuf>,
+    pub attached_capture_indices: Vec<u32>,
+    #[allow(dead_code)]
+    pub total_capture_slices: usize,
 }
 
 /// Composed prompts ready for the provider.

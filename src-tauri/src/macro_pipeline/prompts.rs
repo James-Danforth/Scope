@@ -26,7 +26,7 @@ const L1_OUTPUT_CONTRACT: &str = concat!(
     "\n\nOutput JSON (one object, minified):",
     r#" {"summary":"...","anchors":[{"label":"...","text":"..."}],"boxes":[]} "#,
     "\n\n`anchors` (preferred): each item highlights something on screen.",
-    "\n• `text` — a **short** substring (usually under ~80 characters) copied **character-for-character from the screenshot only** — never from your `summary`, never paraphrased, never composed for the user panel. The app OCR-searches the PNGs for this exact string; if it is not literally visible in an attached image, the highlight fails.",
+    "\n• `text` — a **short literal substring already visible in the attached screenshot** (button, heading, label). Copy it character-for-character from the image. This is **not** part of your answer: do not write `summary` text here, do not paraphrase, do not invent. The app OCR-verifies every anchor against the capture before highlighting; text that is not on screen is removed.",
     "\n• `label` — short human name for the highlight (not shown as OCR input).",
     "\n• `sliceIndex` — required when multiple images are attached (see multi-slice section).",
     "\n\n`summary` — your main answer for the **Scope result panel** (a separate UI the screenshots do not include). Write freely here. **Do not reuse `summary` sentences as `anchors[].text`.** Anchors and summary are independent: summary explains; anchors only quote visible pixels.",
@@ -44,7 +44,7 @@ const L1_READ: &str = concat!(
     "\n\nQuality:",
     "\n• Each anchor must cite **visible** UI that backs up your `summary` — but `text` must still be copied from the image, not from what you wrote in `summary`.",
     "\n• Do not highlight decorative or unrelated UI just because it is visible.",
-    "\n• Prefer one short phrase per anchor (heading, button, label, clause). Never paste a whole paragraph into `text`.",
+    "\n• `summary` explains; `anchors[].text` only **points at** visible UI. If you cannot quote exact on-screen words, omit that anchor.",
 );
 
 // --- L1: edit mode (appended on top of shared contract; read-mode cardinality still applies) ---
@@ -74,9 +74,10 @@ const L1_EDIT: &str = concat!(
 // --- L2: multi-slice ---
 const L2_MULTISLICE: &str = concat!(
     "\n\n**Multiple screenshots** — attached in top-to-bottom scroll order (same window).",
-    "\n• Slice 0 = top of the document; slice N−1 = bottom.",
+    "\n• **Capture slice** index 0 = top of the document; index N−1 = bottom (full scroll capture).",
+    "\n• Fewer images may be attached than captures (near-duplicates omitted); `sliceIndex` always refers to **capture** index, not attachment order.",
     "\n• Each PNG has its own pixel grid. Legacy `boxes` coordinates are relative to the slice named by `sliceIndex`.",
-    "\n• Set `sliceIndex` on every anchor/box to the image that **visibly contains** that `text`. Wrong slice → wrong highlight or wrong Execute target.",
+    "\n• Set `sliceIndex` on every anchor/box to the capture that **visibly contains** that `text`. Wrong slice → wrong highlight or wrong Execute target.",
     "\n• Adjacent slices may overlap. Do not anchor the same paragraph twice — choose the slice where it is fully readable.",
 );
 
@@ -107,16 +108,37 @@ fn build_user_text(prepared: &PreparedMacro) -> String {
     let hk = if hk.is_empty() { "(none)" } else { hk };
     let (w, h) = prepared.screenshot_px;
     let size_line = if w > 0 && h > 0 {
-        format!("Capture:{w}x{h}px (OCR uses full resolution; attached images may be downscaled)\n")
+        format!(
+            "Capture:{w}x{h}px (OCR uses full resolution; model images are content-cropped, deduped, and downscaled)\n"
+        )
     } else {
         String::new()
     };
     let slices_line = if prepared.slice_count > 1 {
-        format!(
-            "Screenshots: {} images, top-to-bottom order. Slice 0 = top, slice {} = bottom.\n",
-            prepared.slice_count,
-            prepared.slice_count.saturating_sub(1)
-        )
+        let total = prepared.slice_count;
+        let attached = &prepared.attached_capture_indices;
+        if attached.len() == total {
+            format!(
+                "Screenshots: {total} images, top-to-bottom capture order. Capture slice 0 = top, slice {} = bottom.\n",
+                total.saturating_sub(1)
+            )
+        } else if attached.is_empty() {
+            format!("Screenshots: {total} captures (see attachments).\n")
+        } else {
+            let idx_list: String = attached
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Screenshots: {} image(s) attached for {} total capture slices (capture indices [{}], top-to-bottom). \
+`sliceIndex` on anchors refers to **capture** index 0..{}, not attachment order.\n",
+                attached.len(),
+                total,
+                idx_list,
+                total.saturating_sub(1)
+            )
+        }
     } else {
         String::new()
     };

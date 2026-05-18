@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tauri::AppHandle;
 
+use crate::image_fingerprint::{rgba_thumb_y_fingerprint, visual_thumb_similar};
 use crate::CaptureMeta;
 #[cfg(windows)]
 use crate::{capture_rect_to_rgba, hwnd_client_rect_on_screen, next_capture_png_path, resolve_wheel_target_hwnd};
@@ -154,49 +155,6 @@ fn wait_for_modifier_release(timeout_ms: u64) {
     }
 }
 
-fn visual_thumb_similar(a: &[u8], b: &[u8], max_mean_abs_diff: f32) -> bool {
-    if a.len() != b.len() || a.is_empty() {
-        return false;
-    }
-    let sum: u64 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(x, y)| x.abs_diff(*y) as u64)
-        .sum();
-    let mean = sum as f32 / a.len() as f32;
-    mean <= max_mean_abs_diff
-}
-
-#[cfg(windows)]
-const THUMB_W: u32 = 72;
-#[cfg(windows)]
-const THUMB_H: u32 = 72;
-
-/// 72×72 grayscale "did the view change?" thumbnail computed directly from the in-memory RGBA
-/// buffer. Nearest-neighbor sampling is good enough for stuck-detection and avoids a PNG decode +
-/// `image::imageops::resize` round-trip (~50-100ms per slice on typical client areas).
-#[cfg(windows)]
-fn rgba_thumb_y_fingerprint(buf: &[u8], w: u32, h: u32) -> Vec<u8> {
-    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-    if w == 0 || h == 0 || buf.len() < expected {
-        return vec![0u8; (THUMB_W * THUMB_H) as usize];
-    }
-    let mut out = Vec::with_capacity((THUMB_W * THUMB_H) as usize);
-    for ty in 0..THUMB_H {
-        let sy = ((ty as u64) * (h as u64) / (THUMB_H as u64)) as u32;
-        for tx in 0..THUMB_W {
-            let sx = ((tx as u64) * (w as u64) / (THUMB_W as u64)) as u32;
-            let i = ((sy * w + sx) * 4) as usize;
-            let r = buf[i] as u32;
-            let g = buf[i + 1] as u32;
-            let b = buf[i + 2] as u32;
-            let y = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
-            out.push(y);
-        }
-    }
-    out
-}
-
 /// One slice in flight: raw RGBA already captured (so the EOF compare can run synchronously) plus
 /// a background thread that's encoding + writing the PNG concurrently with the next scroll.
 #[cfg(windows)]
@@ -307,6 +265,11 @@ impl Drop for ScrollCaptureGuard {
     }
 }
 
+/// Capture phase fills ~0–33% of the orb progress bar.
+fn scroll_capture_progress(captured: usize, max_slices: usize) -> f32 {
+    (captured as f32 / max_slices.max(1) as f32) * 0.33
+}
+
 pub fn capture_scroll_slices(
     app: &AppHandle,
     max_slices: usize,
@@ -375,6 +338,12 @@ pub fn capture_scroll_slices(
         let mut prev_thumb = first.thumb.clone();
         // Pipelined slices: each holds a JoinHandle for the PNG write running in parallel.
         let mut pending: Vec<PendingSlice> = vec![first];
+        crate::emit_macro_busy(
+            app,
+            true,
+            Some(scroll_capture_progress(pending.len(), max_slices)),
+            Some("capture"),
+        );
 
         for _ in 1..max_slices {
             if scroll_capture_should_stop() {
@@ -422,6 +391,12 @@ pub fn capture_scroll_slices(
             }
             prev_thumb = p.thumb.clone();
             pending.push(p);
+            crate::emit_macro_busy(
+                app,
+                true,
+                Some(scroll_capture_progress(pending.len(), max_slices)),
+                Some("capture"),
+            );
             if stop_after_this_slice {
                 break;
             }

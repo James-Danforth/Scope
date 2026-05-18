@@ -43,6 +43,7 @@ impl PreparedPipeline {
         prepared_macro.screenshot_px = (w, h);
 
         let images = preprocess_images::preprocess_images(app, &prepared_macro.def.id, &ocr_slices)?;
+        prepared_macro.attached_capture_indices = images.attached_capture_indices.clone();
 
         let messages = prompts::build_messages(&prepared_macro);
         let log_text = prompts::build_prompt_log(&prepared_macro);

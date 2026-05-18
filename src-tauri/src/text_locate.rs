@@ -257,31 +257,63 @@ fn longest_common_prefix_bytes(a: &str, b: &str) -> usize {
 }
 
 #[cfg(windows)]
-fn score_line_match(line_fold: &str, prep: &AnchorPrep) -> Option<i64> {
-    let idx = line_fold.find(&prep.needle_fold)?;
-    let line_pre = &line_fold[..idx];
-    let line_post = &line_fold[idx + prep.needle_fold.len()..];
-
-    let mut score: i64 = 1_000;
-    if !prep.pre_fold.is_empty() {
-        score += longest_common_suffix_bytes(&prep.pre_fold, line_pre) as i64 * 10;
+fn anchor_text_present_in_ocr(ocr: &PngOcr, anchor: &ModelTextAnchor) -> bool {
+    let Some(prep) = prep_anchor(anchor) else {
+        return false;
+    };
+    for slot in &ocr.line_folds {
+        let Some(line_fold) = slot else {
+            continue;
+        };
+        if score_line_match(line_fold, &prep).is_some() {
+            return true;
+        }
     }
-    if !prep.post_fold.is_empty() {
-        score += longest_common_prefix_bytes(&prep.post_fold, line_post) as i64 * 10;
+    if prep.needle_fold.contains(' ') {
+        return false;
     }
-    score -= (line_fold.len() as i64).saturating_sub(prep.needle_fold.len() as i64) / 8;
-    Some(score)
+    let lines = match ocr.result.Lines() {
+        Ok(l) => l,
+        Err(_) => return false,
+    };
+    let n_lines = match lines.Size() {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    for li in 0..n_lines {
+        let Ok(line) = lines.GetAt(li) else {
+            continue;
+        };
+        let Ok(words) = line.Words() else {
+            continue;
+        };
+        let Ok(nw) = words.Size() else {
+            continue;
+        };
+        for wi in 0..nw {
+            let Ok(w) = words.GetAt(wi) else {
+                continue;
+            };
+            let Ok(t) = w.Text() else {
+                continue;
+            };
+            let wt = fold_for_ocr(&norm(&t.to_string()));
+            if wt.contains(&prep.needle_fold) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
-pub fn boxes_from_anchors_png(
-    png_path: &Path,
-    image_width: u32,
-    image_height: u32,
-    anchors: &[ModelTextAnchor],
-    opts: BoxesFromAnchorsOpts,
-) -> Result<Vec<Option<ModelBox>>, String> {
-    use std::collections::HashSet;
+struct PngOcr {
+    result: windows::Media::Ocr::OcrResult,
+    line_folds: Vec<Option<String>>,
+}
+
+#[cfg(windows)]
+fn recognize_png_ocr(png_path: &Path) -> Result<PngOcr, String> {
     use std::fs;
     use windows::{
         Graphics::Imaging::BitmapDecoder,
@@ -289,11 +321,6 @@ pub fn boxes_from_anchors_png(
         Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
         Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
     };
-
-    let mut out: Vec<Option<ModelBox>> = vec![None; anchors.len()];
-    if anchors.is_empty() {
-        return Ok(out);
-    }
 
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -309,7 +336,6 @@ pub fn boxes_from_anchors_png(
     let _ro = RoGuard;
 
     let bytes = fs::read(png_path).map_err(|e| format!("read png: {e}"))?;
-
     let stream = InMemoryRandomAccessStream::new().map_err(|e| format!("stream: {e:?}"))?;
     let writer =
         DataWriter::CreateDataWriter(&stream).map_err(|e| format!("DataWriter::new: {e:?}"))?;
@@ -336,16 +362,15 @@ pub fn boxes_from_anchors_png(
 
     let engine =
         OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| format!("OcrEngine: {e:?}"))?;
-    let ocr_result = engine
+    let result = engine
         .RecognizeAsync(&bitmap)
         .map_err(|e| format!("RecognizeAsync start: {e:?}"))?
         .get()
         .map_err(|e| format!("recognize: {e:?}"))?;
 
-    let lines = ocr_result.Lines().map_err(|e| format!("Lines: {e:?}"))?;
+    let lines = result.Lines().map_err(|e| format!("Lines: {e:?}"))?;
     let n_lines = lines.Size().map_err(|e| format!("lines Size: {e:?}"))?;
-
-    let mut line_fold_cache: Vec<Option<String>> = Vec::with_capacity(n_lines as usize);
+    let mut line_folds = Vec::with_capacity(n_lines as usize);
     for li in 0..n_lines {
         let line = lines.GetAt(li).map_err(|e| format!("GetAt line: {e:?}"))?;
         let text = line
@@ -353,12 +378,132 @@ pub fn boxes_from_anchors_png(
             .map_err(|e| format!("line Text: {e:?}"))?
             .to_string();
         let folded = fold_for_ocr(&norm(&text));
-        line_fold_cache.push(if folded.is_empty() {
+        line_folds.push(if folded.is_empty() {
             None
         } else {
             Some(folded)
         });
     }
+
+    Ok(PngOcr {
+        result,
+        line_folds,
+    })
+}
+
+/// Keep only anchors whose `text` (or `find`) appears in the **capture** via OCR — not in `summary`.
+///
+/// The model's job is to *name* text that was already on screen before the API call; we verify that here.
+#[cfg(windows)]
+pub fn retain_anchors_visible_on_slices(
+    slices: &[(std::path::PathBuf, crate::CaptureMeta)],
+    anchors: &mut Vec<ModelTextAnchor>,
+) {
+    if anchors.is_empty() || slices.is_empty() {
+        return;
+    }
+
+    let mut ocr_cache: Vec<Option<PngOcr>> = Vec::with_capacity(slices.len());
+    for (path, _) in slices {
+        ocr_cache.push(recognize_png_ocr(path).ok());
+    }
+
+    let before = anchors.len();
+    anchors.retain(|a| {
+        let probe = if !a.text.trim().is_empty() {
+            a
+        } else if !a.find.trim().is_empty() {
+            &ModelTextAnchor {
+                text: a.find.clone(),
+                ..a.clone()
+            }
+        } else {
+            return false;
+        };
+
+        let hinted = probe.slice_index as usize;
+        let mut order: Vec<usize> = Vec::with_capacity(slices.len());
+        if hinted < slices.len() {
+            order.push(hinted);
+        }
+        for i in 0..slices.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+
+        for si in order {
+            let Some(ocr) = ocr_cache.get(si).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            if anchor_text_present_in_ocr(ocr, probe) {
+                return true;
+            }
+        }
+
+        let snippet: String = probe.text.chars().take(56).collect();
+        let suffix = if probe.text.chars().count() > 56 { "…" } else { "" };
+        eprintln!(
+            "scope: dropping anchor {:?} — {:?}{} not found on capture (must be visible screen text, not summary/response prose)",
+            a.label,
+            snippet,
+            suffix
+        );
+        false
+    });
+
+    if before > anchors.len() {
+        eprintln!(
+            "scope: kept {} of {} anchor(s) after OCR screen check",
+            anchors.len(),
+            before
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn retain_anchors_visible_on_slices(
+    _slices: &[(std::path::PathBuf, crate::CaptureMeta)],
+    _anchors: &mut Vec<ModelTextAnchor>,
+) {
+}
+
+#[cfg(windows)]
+fn score_line_match(line_fold: &str, prep: &AnchorPrep) -> Option<i64> {
+    let idx = line_fold.find(&prep.needle_fold)?;
+    let line_pre = &line_fold[..idx];
+    let line_post = &line_fold[idx + prep.needle_fold.len()..];
+
+    let mut score: i64 = 1_000;
+    if !prep.pre_fold.is_empty() {
+        score += longest_common_suffix_bytes(&prep.pre_fold, line_pre) as i64 * 10;
+    }
+    if !prep.post_fold.is_empty() {
+        score += longest_common_prefix_bytes(&prep.post_fold, line_post) as i64 * 10;
+    }
+    score -= (line_fold.len() as i64).saturating_sub(prep.needle_fold.len() as i64) / 8;
+    Some(score)
+}
+
+#[cfg(windows)]
+pub fn boxes_from_anchors_png(
+    png_path: &Path,
+    image_width: u32,
+    image_height: u32,
+    anchors: &[ModelTextAnchor],
+    opts: BoxesFromAnchorsOpts,
+) -> Result<Vec<Option<ModelBox>>, String> {
+    use std::collections::HashSet;
+
+    let mut out: Vec<Option<ModelBox>> = vec![None; anchors.len()];
+    if anchors.is_empty() {
+        return Ok(out);
+    }
+
+    let ocr = recognize_png_ocr(png_path)?;
+    let lines = ocr.result.Lines().map_err(|e| format!("Lines: {e:?}"))?;
+    let n_lines = lines.Size().map_err(|e| format!("lines Size: {e:?}"))?;
+    let line_fold_cache = &ocr.line_folds;
 
     let preps: Vec<Option<AnchorPrep>> = anchors.iter().map(prep_anchor).collect();
     let mut claimed_lines: HashSet<usize> = HashSet::new();

@@ -1,5 +1,7 @@
 mod ai;
 mod automation;
+mod content_crop;
+mod image_fingerprint;
 #[cfg(windows)]
 mod find_replace_exec;
 mod macro_pipeline;
@@ -993,6 +995,50 @@ pub struct EditTargetSummary {
     pub replace: String,
 }
 
+/// Payload for `scope:macro-busy` — orb progress / spinner while a macro runs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroBusyPayload {
+    pub busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+pub(crate) fn emit_macro_busy(
+    app: &AppHandle,
+    busy: bool,
+    progress: Option<f32>,
+    phase: Option<&str>,
+) {
+    let payload = MacroBusyPayload {
+        busy,
+        progress: progress.map(|p| p.clamp(0.0, 1.0)),
+        phase: phase.map(str::to_string),
+    };
+    let _ = app.emit_to("main", "scope:macro-busy", payload);
+}
+
+struct MacroBusyGuard {
+    app: AppHandle,
+}
+
+impl MacroBusyGuard {
+    fn begin(app: &AppHandle) -> Self {
+        emit_macro_busy(app, true, Some(0.0), Some("capture"));
+        Self {
+            app: app.clone(),
+        }
+    }
+}
+
+impl Drop for MacroBusyGuard {
+    fn drop(&mut self) {
+        emit_macro_busy(&self.app, false, None, None);
+    }
+}
+
 /// Payload for `scope:macro-flow-result` — UI shows macro name, prompt, and model reply.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1530,6 +1576,7 @@ fn resolve_and_save_macro_target_hwnd(app: &AppHandle) {
 fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
     let app = app.clone();
     std::thread::spawn(move || {
+        let _busy = MacroBusyGuard::begin(&app);
         let Some(m) = macro_by_id(&app, &macro_id) else {
             let payload = MacroFlowResult {
                 macro_name: "(error)".into(),
@@ -1564,6 +1611,8 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             capture_active_window_impl(&app).map(|t| vec![t])
         };
 
+        emit_macro_busy(&app, true, Some(0.36), Some("prepare"));
+
         let (slices_opt, capture_error) = match slices_result {
             Ok(v) if !v.is_empty() => (Some(v), None),
             Ok(_) => (None, Some("Capture returned no slices.".into())),
@@ -1597,6 +1646,7 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 }
             };
             let prompt_sent = pipeline.prompt_log().to_string();
+            emit_macro_busy(&app, true, Some(0.48), Some("prepare"));
             let use_mock_boxes = env_flag("SCOPE_MOCK_BOXES");
             if use_mock_boxes && mock_return_logging_enabled() {
                 eprintln!("scope[pipeline]: mock mode — prompts prepared, skipping Gemini");
@@ -1763,6 +1813,7 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                     .unwrap_or_else(|_| "{\"summary\":\"Mock highlights\",\"anchors\":[],\"boxes\":[]}".into())
                 }
             } else {
+                emit_macro_busy(&app, true, Some(0.55), Some("model"));
                 let params = pipeline.ai_chat_params(Some("gemini".into()));
                 match ai::chat(params) {
                     Ok(text) => text,
@@ -1770,10 +1821,15 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
                 }
             };
 
+            emit_macro_busy(&app, true, Some(0.78), Some("highlights"));
+
             // Postprocess: sanitize fences, parse JSON, normalize anchors (OCR uses full-res `slices`).
             match macro_pipeline::postprocess_model_response(&raw, m.mode, slice_count) {
                 Ok(postprocessed) => {
-                    let parsed = postprocessed.parsed;
+                    let mut parsed = postprocessed.parsed;
+                    // Anchors must name text already on the capture — not prose from `summary`.
+                    text_locate::retain_anchors_visible_on_slices(&slices, &mut parsed.anchors);
+                    emit_macro_busy(&app, true, Some(0.88), Some("highlights"));
                     if mock_return_logging_enabled() {
                         if parsed.anchors.is_empty() {
                             eprintln!("scope[ai]: 0 anchors (summary: {})", parsed.summary.trim());

@@ -35,6 +35,7 @@ pub fn preprocess_macro(def: MacroDef, slice_count: usize) -> PreparedMacro {
         def: m,
         slice_count: slice_count.max(1),
         screenshot_px: (0, 0),
+        attached_capture_indices: Vec::new(),
     }
 }
 

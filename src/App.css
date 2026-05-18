@@ -166,6 +166,70 @@ body {
   z-index: 5;
   pointer-events: auto;
   transition: transform var(--scope-anim-duration) var(--scope-anim-ease);
+  --orb-progress: 0;
+}
+
+/* Progress ring (conic fill) around the lens housing */
+.orb-progress-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.orb--busy .orb-progress-ring {
+  opacity: 1;
+  background: conic-gradient(
+    from -90deg,
+    rgba(110, 168, 255, 0.95) calc(var(--orb-progress, 0) * 360deg),
+    rgba(110, 168, 255, 0.12) 0
+  );
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+}
+
+/* Indeterminate: slow spin until first progress tick */
+.orb--busy:not(.orb--progress) .orb-progress-ring {
+  background: conic-gradient(
+    from -90deg,
+    rgba(110, 168, 255, 0.9) 0deg 72deg,
+    rgba(110, 168, 255, 0.1) 72deg 360deg
+  );
+  animation: orb-progress-spin 1.1s linear infinite;
+}
+
+.orb-spinner {
+  position: absolute;
+  z-index: 2;
+  inset: 11px;
+  border-radius: 50%;
+  border: 2px solid rgba(110, 168, 255, 0.22);
+  border-top-color: rgba(200, 225, 255, 0.95);
+  opacity: 0;
+  pointer-events: none;
+  animation: orb-spinner-rotate 0.75s linear infinite;
+}
+
+.orb--busy .orb-spinner {
+  opacity: 1;
+}
+
+.orb--busy .orb-inner {
+  filter: brightness(0.92) saturate(1.08);
+}
+
+@keyframes orb-progress-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes orb-spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .shell-open .orb {
@@ -179,6 +243,8 @@ body {
 
 /* Glass objective: specular + cool tint + edge vignette */
 .orb-inner {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 100%;

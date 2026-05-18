@@ -7,67 +7,6 @@ use super::types::PostprocessedResponse;
 
 const MAX_ANCHORS_READ: usize = 8;
 const MAX_ANCHORS_EDIT: usize = 8;
-/// OCR works best on short literals; longer `text` is usually summary paraphrase.
-const MAX_ANCHOR_TEXT_CHARS: usize = 120;
-/// If `text` is this long and appears inside `summary`, treat it as summary→anchor leakage.
-const SUMMARY_LEAK_MIN_CHARS: usize = 48;
-
-/// Anchor `text` copied from the model's `summary` (result panel) instead of the screenshot.
-fn anchor_text_likely_from_summary(anchor_text: &str, summary: &str) -> bool {
-    let t = anchor_text.trim();
-    let s = summary.trim();
-    if t.len() < SUMMARY_LEAK_MIN_CHARS || s.is_empty() {
-        return false;
-    }
-    s.contains(t)
-}
-
-fn anchor_text_too_long_for_ocr(anchor_text: &str) -> bool {
-    anchor_text.chars().count() > MAX_ANCHOR_TEXT_CHARS
-}
-
-fn filter_invalid_anchor_text(parsed: &mut ModelVisionResponse) {
-    let summary = parsed.summary.clone();
-    let before = parsed.anchors.len();
-    parsed.anchors.retain(|a| {
-        let t = a.text.trim();
-        if t.is_empty() {
-            return true;
-        }
-        if anchor_text_too_long_for_ocr(t) {
-            eprintln!(
-                "scope: dropping anchor — `text` too long for OCR ({} chars); use a short visible phrase: {:?}…",
-                t.chars().count(),
-                t.chars().take(48).collect::<String>()
-            );
-            return false;
-        }
-        if anchor_text_likely_from_summary(t, &summary) {
-            eprintln!(
-                "scope: dropping anchor — `text` matches `summary` (result-panel prose), not a screenshot quote: {:?}…",
-                t.chars().take(64).collect::<String>()
-            );
-            return false;
-        }
-        true
-    });
-    if parsed.anchors.len() < before && mock_return_logging_enabled() {
-        eprintln!(
-            "scope[postprocess]: removed {} anchor(s) with invalid `text` (kept {})",
-            before - parsed.anchors.len(),
-            parsed.anchors.len()
-        );
-    }
-}
-
-fn mock_return_logging_enabled() -> bool {
-    std::env::var("SCOPE_MOCK_RETURN")
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            v == "1" || v == "true" || v == "yes"
-        })
-        .unwrap_or(false)
-}
 
 /// Strip markdown code fences and leading/trailing noise so JSON parse is stable.
 pub fn sanitize_model_text(raw: &str) -> String {
@@ -148,7 +87,6 @@ pub fn normalize_response(parsed: &mut ModelVisionResponse, slice_count: usize, 
         normalize_box(b, slice_count);
     }
     parsed.anchors.retain(|a| !a.text.is_empty() || !a.find.is_empty());
-    filter_invalid_anchor_text(parsed);
     dedupe_anchors(&mut parsed.anchors);
     cap_anchors(&mut parsed.anchors, mode);
 }
@@ -235,27 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn postprocess_drops_anchor_copied_from_summary() {
-        let long = "The purpose of this document is to provide a long, uninterrupted stream of text.";
-        let raw = format!(
-            r#"{{"summary":"{long}","anchors":[{{"label":"intro","text":"{long}"}}],"boxes":[]}}"#
-        );
-        let p = postprocess_model_response(&raw, MacroMode::Read, 1).unwrap();
-        assert!(p.parsed.anchors.is_empty());
-    }
-
-    #[test]
-    fn postprocess_drops_anchor_text_over_max_length() {
-        let long = "a".repeat(150);
-        let raw = format!(
-            r#"{{"summary":"short","anchors":[{{"label":"x","text":"{long}"}}],"boxes":[]}}"#
-        );
-        let p = postprocess_model_response(&raw, MacroMode::Read, 1).unwrap();
-        assert!(p.parsed.anchors.is_empty());
-    }
-
-    #[test]
-    fn postprocess_keeps_short_anchor_even_if_in_summary() {
+    fn postprocess_keeps_anchor_text_from_json_even_if_also_in_summary() {
         let raw = r#"{"summary":"Click Save when done.","anchors":[{"label":"btn","text":"Save"}],"boxes":[]}"#;
         let p = postprocess_model_response(raw, MacroMode::Read, 1).unwrap();
         assert_eq!(p.parsed.anchors.len(), 1);

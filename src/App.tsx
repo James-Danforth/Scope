@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AiChatParams, MacroDef } from "./types";
+import type { AiChatParams, MacroBusyPayload, MacroDef } from "./types";
 import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
 
@@ -54,6 +54,9 @@ function App() {
   const [aiTestReply, setAiTestReply] = useState<string | null>(null);
   const [aiTestError, setAiTestError] = useState<string | null>(null);
   const [aiTestBusy, setAiTestBusy] = useState(false);
+  const [macroBusy, setMacroBusy] = useState(false);
+  const [macroProgress, setMacroProgress] = useState<number | null>(null);
+  const [macroPhase, setMacroPhase] = useState<string | null>(null);
 
   const dialogOpen = helpOpen || menuOpen || settingsOpen;
 
@@ -63,6 +66,21 @@ function App() {
   const menuBodyRef = useRef<HTMLDivElement>(null);
   const scrollToNewMacroRef = useRef(false);
   useOverlayClickThrough(orbRef, panelRef, sheetRef, open, dialogOpen);
+
+  useEffect(() => {
+    let unlistenBusy: (() => void) | undefined;
+    void listen<MacroBusyPayload>("scope:macro-busy", (e) => {
+      const { busy, progress, phase } = e.payload;
+      setMacroBusy(busy);
+      setMacroProgress(busy && progress != null ? progress : null);
+      setMacroPhase(busy && phase ? phase : null);
+    }).then((fn) => {
+      unlistenBusy = fn;
+    });
+    return () => {
+      unlistenBusy?.();
+    };
+  }, []);
 
   useEffect(() => {
     let unlistenErr: (() => void) | undefined;
@@ -611,12 +629,26 @@ function App() {
       <button
         ref={orbRef}
         type="button"
-        className="orb"
+        className={`orb${macroBusy ? " orb--busy" : ""}${macroProgress != null ? " orb--progress" : ""}`}
         aria-expanded={open}
-        aria-label={open ? "Close Scope toolbar" : "Open Scope toolbar"}
+        aria-busy={macroBusy}
+        aria-label={
+          macroBusy
+            ? `Scope working${macroPhase ? `: ${macroPhase}` : ""}`
+            : open
+              ? "Close Scope toolbar"
+              : "Open Scope toolbar"
+        }
+        style={
+          macroProgress != null
+            ? ({ "--orb-progress": String(macroProgress) } as CSSProperties)
+            : undefined
+        }
         onClick={() => setOpen((v) => !v)}
       >
+        <span className="orb-progress-ring" aria-hidden="true" />
         <span className="orb-inner" />
+        {macroBusy ? <span className="orb-spinner" aria-hidden="true" /> : null}
       </button>
 
       {toast ? (
