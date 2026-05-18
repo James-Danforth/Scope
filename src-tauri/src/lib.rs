@@ -929,7 +929,6 @@ fn sync_macro_shortcuts(app: &AppHandle) -> Result<(), String> {
             if ev.state == ShortcutState::Pressed {
                 #[cfg(windows)]
                 resolve_and_save_macro_target_hwnd(&app);
-                let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
                 run_macro_hotkey_flow(app, id.clone());
             }
         })
@@ -961,7 +960,6 @@ fn apply_macro_hotkeys(app: tauri::AppHandle, mut macros: Vec<MacroDef>) -> Resu
             if ev.state == ShortcutState::Pressed {
                 #[cfg(windows)]
                 resolve_and_save_macro_target_hwnd(&app);
-                let _ = app.emit_to("main", "scope:macro-hotkey-pressed", true);
                 run_macro_hotkey_flow(app, id.clone());
             }
         })

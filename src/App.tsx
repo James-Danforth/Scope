@@ -65,16 +65,7 @@ function App() {
   useOverlayClickThrough(orbRef, panelRef, sheetRef, open, dialogOpen);
 
   useEffect(() => {
-    let unlistenPressed: (() => void) | undefined;
     let unlistenErr: (() => void) | undefined;
-    void listen<boolean>("scope:macro-hotkey-pressed", () => {
-      setToast("Macro: capture + Gemini…");
-      window.setTimeout(() => {
-        setToast((t) => (t === "Macro: capture + Gemini…" ? null : t));
-      }, 4000);
-    }).then((fn) => {
-      unlistenPressed = fn;
-    });
     void listen<string>("scope:macro-flow-window-error", (e) => {
       setToast(e.payload);
       window.setTimeout(() => {
@@ -84,7 +75,6 @@ function App() {
       unlistenErr = fn;
     });
     return () => {
-      unlistenPressed?.();
       unlistenErr?.();
     };
   }, []);

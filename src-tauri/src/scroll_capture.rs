@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
 
@@ -17,12 +18,55 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, SetCursorPos, SetForegroundWindow,
 };
+
+static SCROLL_CAPTURE_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+fn request_scroll_capture_cancel() {
+    SCROLL_CAPTURE_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+fn reset_scroll_capture_cancel() {
+    SCROLL_CAPTURE_CANCELLED.store(false, Ordering::SeqCst);
+}
+
+fn scroll_capture_cancel_requested() -> bool {
+    SCROLL_CAPTURE_CANCELLED.load(Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+fn shift_enter_pressed() -> bool {
+    unsafe {
+        (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0
+            && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+#[cfg(windows)]
+fn scroll_capture_should_stop() -> bool {
+    if shift_enter_pressed() {
+        request_scroll_capture_cancel();
+    }
+    scroll_capture_cancel_requested()
+}
+
+#[cfg(windows)]
+fn sleep_settle_while_watching_stop(total_ms: u64) {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        let step = remaining.min(25);
+        std::thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+        if shift_enter_pressed() {
+            request_scroll_capture_cancel();
+        }
+    }
+}
 
 /// Returns `true` if any wheel-modifying key (Ctrl/Shift/Alt) is currently held by the OS, either
 /// physically or via a prior synthetic key event.
@@ -248,6 +292,7 @@ pub fn capture_scroll_slices(
     app: &AppHandle,
     max_slices: usize,
 ) -> Result<Vec<(std::path::PathBuf, CaptureMeta)>, String> {
+    reset_scroll_capture_cancel();
     if max_slices == 0 {
         return Err("max_slices must be > 0".into());
     }
@@ -311,6 +356,9 @@ pub fn capture_scroll_slices(
         let mut pending: Vec<PendingSlice> = vec![first];
 
         for _ in 1..max_slices {
+            if scroll_capture_should_stop() {
+                break;
+            }
             if !SetForegroundWindow(target).as_bool() {
                 // Still attempt scroll — focus might already be correct.
             }
@@ -328,7 +376,8 @@ pub fn capture_scroll_slices(
                     inter_notch_ms,
                 )?;
             }
-            std::thread::sleep(Duration::from_millis(scroll_delay_ms));
+            sleep_settle_while_watching_stop(scroll_delay_ms);
+            let stop_after_this_slice = scroll_capture_should_stop();
 
             let now = GetForegroundWindow();
             if now != target {
@@ -352,6 +401,9 @@ pub fn capture_scroll_slices(
             }
             prev_thumb = p.thumb.clone();
             pending.push(p);
+            if stop_after_this_slice {
+                break;
+            }
         }
 
         // PNG writes have been streaming in the background while we scrolled. Join them all so the
