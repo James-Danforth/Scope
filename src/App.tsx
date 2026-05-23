@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AiChatParams, MacroDef } from "./types";
+import type { AiChatParams, MacroBusyPayload, MacroDef } from "./types";
 import { useOverlayClickThrough } from "./useOverlayClickThrough";
 import "./App.css";
 
@@ -54,6 +54,9 @@ function App() {
   const [aiTestReply, setAiTestReply] = useState<string | null>(null);
   const [aiTestError, setAiTestError] = useState<string | null>(null);
   const [aiTestBusy, setAiTestBusy] = useState(false);
+  const [macroBusy, setMacroBusy] = useState(false);
+  const [macroProgress, setMacroProgress] = useState<number | null>(null);
+  const [macroPhase, setMacroPhase] = useState<string | null>(null);
 
   const dialogOpen = helpOpen || menuOpen || settingsOpen;
 
@@ -65,16 +68,22 @@ function App() {
   useOverlayClickThrough(orbRef, panelRef, sheetRef, open, dialogOpen);
 
   useEffect(() => {
-    let unlistenPressed: (() => void) | undefined;
-    let unlistenErr: (() => void) | undefined;
-    void listen<boolean>("scope:macro-hotkey-pressed", () => {
-      setToast("Macro: capture + Gemini…");
-      window.setTimeout(() => {
-        setToast((t) => (t === "Macro: capture + Gemini…" ? null : t));
-      }, 4000);
+    let unlistenBusy: (() => void) | undefined;
+    void listen<MacroBusyPayload>("scope:macro-busy", (e) => {
+      const { busy, progress, phase } = e.payload;
+      setMacroBusy(busy);
+      setMacroProgress(busy && progress != null ? progress : null);
+      setMacroPhase(busy && phase ? phase : null);
     }).then((fn) => {
-      unlistenPressed = fn;
+      unlistenBusy = fn;
     });
+    return () => {
+      unlistenBusy?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let unlistenErr: (() => void) | undefined;
     void listen<string>("scope:macro-flow-window-error", (e) => {
       setToast(e.payload);
       window.setTimeout(() => {
@@ -84,7 +93,6 @@ function App() {
       unlistenErr = fn;
     });
     return () => {
-      unlistenPressed?.();
       unlistenErr?.();
     };
   }, []);
@@ -218,6 +226,14 @@ function App() {
     setMacros((m) => m.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   };
 
+  const quitApp = async () => {
+    try {
+      await invoke("quit_app");
+    } catch (e) {
+      setToast(String(e));
+    }
+  };
+
   const runAiTest = async () => {
     const content = aiTestPrompt.trim() || "Hello";
     setAiTestBusy(true);
@@ -276,9 +292,96 @@ function App() {
               <code>ctrl+alt+…</code> on Windows (often eaten as AltGr).
             </p>
             <p>
+              <strong>Shift+Enter</strong> — While Scope is <em>scrolling to capture</em> a long page,
+              this stops capture early. After highlights appear, the same chord advances to the next
+              highlight group and scrolls the document to that slice (last step dismisses).
+            </p>
+            <p>
               <strong>Menu</strong> is where you edit macros. <strong>Settings</strong> shows app
               paths and diagnostics such as the model test.
             </p>
+
+            <section className="help-guide" aria-labelledby="help-prompts-title">
+              <h3 id="help-prompts-title" className="help-guide-title">
+                Writing good macro instructions
+              </h3>
+              <p>
+                The <strong>Instructions</strong> field in Menu is the Task you send to the model
+                with each capture. Clear instructions matter more than the macro name. Scope adds
+                system rules for JSON output and for <strong>Read</strong> vs <strong>Edit</strong>{" "}
+                mode — your text should say <em>what</em> you want, not how to format JSON.
+              </p>
+
+              <h4 className="help-guide-subtitle">Read mode</h4>
+              <p>Use when you want explanations, summaries, or highlights — no automatic typing.</p>
+              <ul className="help-guide-list">
+                <li>
+                  Say what to focus on: “the email draft in the composer,” “the error dialog,” “the
+                  selected paragraph.”
+                </li>
+                <li>
+                  Say how many highlights if it matters: “flag exactly two unclear sentences,” “top
+                  three risks.”
+                </li>
+                <li>
+                  Say what to ignore: “ignore the inbox list,” “ignore the IDE sidebar.”
+                </li>
+              </ul>
+              <p className="help-example-label">Strong example</p>
+              <pre className="help-example help-example--good">
+                {`Summarize the visible Google Doc in 3 sentences. Highlight the title and one sentence that states the main claim. Ignore the menu bar and comments sidebar.`}
+              </pre>
+              <p className="help-example-label">Weak example</p>
+              <pre className="help-example help-example--weak">
+                {`Analyze this.`}
+              </pre>
+
+              <h4 className="help-guide-subtitle">Edit mode</h4>
+              <p>
+                Use when you want typo fixes or rewrites you can <strong>Execute</strong> after
+                reviewing suggestions. The model must quote text exactly as it appears on screen.
+              </p>
+              <ul className="help-guide-list">
+                <li>
+                  Name the kind of edit: proofread, fix placeholders, tighten tone, replace
+                  bracketed markers.
+                </li>
+                <li>
+                  Limit scope: “document body only,” “subject line only,” “do not change
+                  signatures.”
+                </li>
+                <li>
+                  For long pages, turn on <strong>Scroll capture</strong> and mention the long
+                  document so the model uses all slices.
+                </li>
+              </ul>
+              <p className="help-example-label">Strong example</p>
+              <pre className="help-example help-example--good">
+                {`Proofread the visible document body for typos and grammar. Fix bracketed placeholders like [Replace this]. Do not edit headers, footers, or UI chrome.`}
+              </pre>
+              <p className="help-example-label">Weak example</p>
+              <pre className="help-example help-example--weak">
+                {`Make it better.`}
+              </pre>
+
+              <h4 className="help-guide-subtitle">Quick checklist</h4>
+              <ul className="help-guide-list">
+                <li>
+                  <strong>Specific</strong> — what region, what outcome, what to skip.
+                </li>
+                <li>
+                  <strong>Bounded</strong> — how many items or how deep (short summary vs detailed).
+                </li>
+                <li>
+                  <strong>Visible</strong> — only ask about text or UI that is on screen (scroll or
+                  resize first if needed).
+                </li>
+                <li>
+                  <strong>Plain language</strong> — no JSON field names required; Scope handles the
+                  response format.
+                </li>
+              </ul>
+            </section>
           </div>
         </aside>
       ) : null}
@@ -295,9 +398,14 @@ function App() {
             <h2 id="settings-title" className="sheet-title">
               Settings
             </h2>
-            <button type="button" className="sheet-close" onClick={() => setSettingsOpen(false)}>
-              Close
-            </button>
+            <div className="sheet-head-actions">
+              <button type="button" className="sheet-quit" onClick={() => void quitApp()}>
+                Quit
+              </button>
+              <button type="button" className="sheet-close" onClick={() => setSettingsOpen(false)}>
+                Close
+              </button>
+            </div>
           </div>
           <div className="sheet-body sheet-scroll">
             <p className="sheet-lead">
@@ -415,7 +523,7 @@ function App() {
                         <textarea
                           rows={4}
                           value={m.description}
-                          placeholder="What the model should do with the screenshot…"
+                          placeholder="What to do with the capture — see Help → Writing good macro instructions"
                           onChange={(e) => patchMacro(m.id, { description: e.target.value })}
                         />
                       </label>
@@ -534,12 +642,26 @@ function App() {
       <button
         ref={orbRef}
         type="button"
-        className="orb"
+        className={`orb${macroBusy ? " orb--busy" : ""}${macroProgress != null ? " orb--progress" : ""}`}
         aria-expanded={open}
-        aria-label={open ? "Close Scope toolbar" : "Open Scope toolbar"}
+        aria-busy={macroBusy}
+        aria-label={
+          macroBusy
+            ? `Scope working${macroPhase ? `: ${macroPhase}` : ""}`
+            : open
+              ? "Close Scope toolbar"
+              : "Open Scope toolbar"
+        }
+        style={
+          macroProgress != null
+            ? ({ "--orb-progress": String(macroProgress) } as CSSProperties)
+            : undefined
+        }
         onClick={() => setOpen((v) => !v)}
       >
+        <span className="orb-progress-ring" aria-hidden="true" />
         <span className="orb-inner" />
+        {macroBusy ? <span className="orb-spinner" aria-hidden="true" /> : null}
       </button>
 
       {toast ? (

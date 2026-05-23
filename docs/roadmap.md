@@ -30,6 +30,7 @@ Phases are **suggestions**, not commitments. Reorder based on what validates the
 - Optional region picker before capture.
 - Basic settings: model, temperature, capture target (active window vs display).
 - **Planning doc:** `docs/macro-automation-plan.md` — long-doc autoscroll + multi-capture, edit-suggestion nametags, and Execute (find/replace) milestones.
+- **Planning doc:** `docs/prompts-and-image-tokens.md` — system prompt layers (mode + user Task), image preprocessing for vision cost, and pre-send preview.
 
 **Exit criteria:** Non-author user can set up a chord without reading source code.
 

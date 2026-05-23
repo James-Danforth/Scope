@@ -50,6 +50,13 @@ export interface EditTargetSummary {
   replace: string;
 }
 
+/** Emitted as `scope:macro-busy` while a macro hotkey flow runs. */
+export interface MacroBusyPayload {
+  busy: boolean;
+  progress?: number;
+  phase?: string;
+}
+
 /** Emitted as `scope:macro-flow-result` after the macro hotkey. */
 export interface MacroFlowResultPayload {
   macroName: string;

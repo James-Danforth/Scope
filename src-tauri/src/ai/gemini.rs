@@ -77,7 +77,20 @@ fn gemini_http_error_message(status: reqwest::StatusCode, body: &str) -> String 
     }
 }
 
-fn attach_inline_png(contents: &mut [serde_json::Value], b64: &str) -> Result<(), String> {
+fn mime_for_image_path(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    }
+}
+
+fn attach_inline_image(
+    contents: &mut [serde_json::Value],
+    b64: &str,
+    mime_type: &str,
+) -> Result<(), String> {
     for entry in contents.iter_mut().rev() {
         if entry.get("role").and_then(|r| r.as_str()) != Some("user") {
             continue;
@@ -88,7 +101,7 @@ fn attach_inline_png(contents: &mut [serde_json::Value], b64: &str) -> Result<()
             .ok_or_else(|| "gemini: missing parts".to_string())?;
         parts.push(json!({
             "inline_data": {
-                "mime_type": "image/png",
+                "mime_type": mime_type,
                 "data": b64
             }
         }));
@@ -97,7 +110,8 @@ fn attach_inline_png(contents: &mut [serde_json::Value], b64: &str) -> Result<()
     Err("Gemini vision: no user turn to attach image to".to_string())
 }
 
-pub fn chat(messages: &[AiMessage], inline_png_b64: &[String]) -> Result<String, String> {
+/// `(path, base64)` — mime type is inferred from the path extension.
+pub fn chat(messages: &[AiMessage], inline_png_b64: &[(&str, String)]) -> Result<String, String> {
     let key = std::env::var("GEMINI_API_KEY")
         .map_err(|_| "Missing GEMINI_API_KEY (set in src-tauri/.env)".to_string())?;
     if key.trim().is_empty() {
@@ -108,8 +122,9 @@ pub fn chat(messages: &[AiMessage], inline_png_b64: &[String]) -> Result<String,
     let model = model.trim_start_matches("models/").to_string();
 
     let (mut contents, system) = to_gemini_contents(messages)?;
-    for b64 in inline_png_b64 {
-        attach_inline_png(&mut contents, b64)?;
+    for (path, b64) in inline_png_b64 {
+        let mime = mime_for_image_path(path);
+        attach_inline_image(&mut contents, b64, mime)?;
     }
 
     let client = Client::builder()

@@ -8,6 +8,7 @@ Welcome to the documentation for **Scope**, a desktop AI companion that uses opt
 2. **[privacy-and-security.md](privacy-and-security.md)** — How sensitive capture is; what you must design for before shipping.
 3. **[architecture.md](architecture.md)** — Components, data flow, and technology choices to decide.
 4. **[roadmap.md](roadmap.md)** — Suggested phases from prototype to a partner-ready v1.
+5. **[prompts-and-image-tokens.md](prompts-and-image-tokens.md)** — System prompt layering (read/edit modes + user Task), image token optimization (crop, blur, dual pipeline).
 
 ## Audience
 
