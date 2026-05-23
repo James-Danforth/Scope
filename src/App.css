@@ -365,6 +365,23 @@ body {
   background: rgba(255, 255, 255, 0.1);
 }
 
+.sheet-quit {
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(220, 120, 120, 0.45);
+  background: rgba(120, 40, 40, 0.25);
+  color: rgba(255, 210, 210, 0.95);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sheet-quit:hover {
+  background: rgba(140, 50, 50, 0.4);
+}
+
 .sheet-body {
   padding: 12px;
   font-size: 13px;

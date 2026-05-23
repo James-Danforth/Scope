@@ -34,16 +34,82 @@ fn trim_field(s: &str) -> String {
     s.trim().to_string()
 }
 
+/// Normalize curly/smart quotes and odd whitespace from model output.
+fn normalize_literal_field(s: &str) -> String {
+    let mut t = trim_field(s);
+    if t.is_empty() {
+        return t;
+    }
+    const CURLY: [(&str, &str); 6] = [
+        ("\u{2018}", "'"),
+        ("\u{2019}", "'"),
+        ("\u{201c}", "\""),
+        ("\u{201d}", "\""),
+        ("\u{2013}", "-"),
+        ("\u{2014}", "-"),
+    ];
+    for (from, to) in CURLY {
+        if t.contains(from) {
+            t = t.replace(from, to);
+        }
+    }
+    // Collapse internal runs of whitespace (OCR still matches; Execute uses original find).
+    if t.chars().any(char::is_whitespace) && !t.contains('\n') {
+        t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    t
+}
+
+/// When the model returns legacy pixel `boxes` with find/replace but no anchors, promote them.
+fn promote_boxes_to_anchors(parsed: &mut ModelVisionResponse, mode: MacroMode) {
+    if mode != MacroMode::EditSuggestion || !parsed.anchors.is_empty() {
+        return;
+    }
+    for b in &parsed.boxes {
+        let find = normalize_literal_field(&b.find);
+        if find.is_empty() {
+            continue;
+        }
+        parsed.anchors.push(ModelTextAnchor {
+            label: trim_field(&b.label),
+            text: find.clone(),
+            slice_index: b.slice_index,
+            recommendation: trim_field(&b.recommendation),
+            find,
+            replace: normalize_literal_field(&b.replace),
+        });
+    }
+}
+
+fn sync_edit_anchor_fields(a: &mut ModelTextAnchor) {
+    // `text` = OCR probe; `find` = Execute selection. Keep them aligned when the model only fills one.
+    if a.text.is_empty() && !a.find.is_empty() {
+        a.text = a.find.clone();
+    } else if a.find.is_empty() && !a.text.is_empty() {
+        a.find = a.text.clone();
+    } else if !a.text.is_empty()
+        && !a.find.is_empty()
+        && a.text != a.find
+        && a.text.contains(a.find.as_str())
+    {
+        // Model quoted a longer phrase in `text` but a tighter span in `find` — keep both.
+    } else if !a.text.is_empty() && !a.find.is_empty() && a.text != a.find {
+        // Prefer `find` for OCR when they disagree (Execute target is authoritative).
+        a.text = a.find.clone();
+    }
+}
+
 fn normalize_anchor(a: &mut ModelTextAnchor, slice_count: usize, mode: MacroMode) {
     let last = slice_count.saturating_sub(1);
     a.slice_index = (a.slice_index as usize).min(last) as u32;
     a.label = trim_field(&a.label);
-    a.text = trim_field(&a.text);
+    a.text = normalize_literal_field(&a.text);
     a.recommendation = trim_field(&a.recommendation);
-    a.find = trim_field(&a.find);
-    a.replace = trim_field(&a.replace);
-    if mode == MacroMode::EditSuggestion && a.find.is_empty() && !a.text.is_empty() {
-        a.find = a.text.clone();
+    a.find = normalize_literal_field(&a.find);
+    a.replace = normalize_literal_field(&a.replace);
+
+    if mode == MacroMode::EditSuggestion {
+        sync_edit_anchor_fields(a);
     }
 }
 
@@ -52,14 +118,18 @@ fn normalize_box(b: &mut ModelBox, slice_count: usize) {
     b.slice_index = (b.slice_index as usize).min(last) as u32;
     b.label = trim_field(&b.label);
     b.recommendation = trim_field(&b.recommendation);
-    b.find = trim_field(&b.find);
-    b.replace = trim_field(&b.replace);
+    b.find = normalize_literal_field(&b.find);
+    b.replace = normalize_literal_field(&b.replace);
 }
 
-fn dedupe_anchors(anchors: &mut Vec<ModelTextAnchor>) {
+fn dedupe_anchors(anchors: &mut Vec<ModelTextAnchor>, mode: MacroMode) {
     let mut seen = Vec::new();
     anchors.retain(|a| {
-        let key = (a.slice_index, a.text.clone());
+        let key = if mode == MacroMode::EditSuggestion {
+            (a.slice_index, a.find.clone())
+        } else {
+            (a.slice_index, a.text.clone())
+        };
         if seen.contains(&key) {
             false
         } else {
@@ -77,9 +147,43 @@ fn cap_anchors(anchors: &mut Vec<ModelTextAnchor>, mode: MacroMode) {
     anchors.truncate(cap);
 }
 
+fn filter_edit_anchors(anchors: &mut Vec<ModelTextAnchor>) {
+    let before = anchors.len();
+    anchors.retain(|a| !a.find.trim().is_empty());
+    let dropped_empty_find = before.saturating_sub(anchors.len());
+    if dropped_empty_find > 0 {
+        eprintln!(
+            "scope[postprocess]: dropped {dropped_empty_find} edit anchor(s) with empty `find` (not executable)"
+        );
+    }
+
+    let before = anchors.len();
+    anchors.retain(|a| a.find != a.replace);
+    let dropped_noop = before.saturating_sub(anchors.len());
+    if dropped_noop > 0 {
+        eprintln!("scope[postprocess]: dropped {dropped_noop} edit anchor(s) where find == replace (no-op)");
+    }
+
+    for a in anchors.iter() {
+        if a.replace.trim().is_empty() {
+            eprintln!(
+                "scope[postprocess]: edit anchor {:?} has empty `replace` — Execute will delete `find` only",
+                a.label
+            );
+        }
+        if a.recommendation.trim() == a.replace.trim() && !a.replace.is_empty() {
+            eprintln!(
+                "scope[postprocess]: edit anchor {:?} — `recommendation` duplicates `replace`; recommendation should be rationale only",
+                a.label
+            );
+        }
+    }
+}
+
 /// Normalize parsed response in-place (deterministic).
 pub fn normalize_response(parsed: &mut ModelVisionResponse, slice_count: usize, mode: MacroMode) {
     parsed.summary = trim_field(&parsed.summary);
+    promote_boxes_to_anchors(parsed, mode);
     for a in &mut parsed.anchors {
         normalize_anchor(a, slice_count, mode);
     }
@@ -87,7 +191,10 @@ pub fn normalize_response(parsed: &mut ModelVisionResponse, slice_count: usize, 
         normalize_box(b, slice_count);
     }
     parsed.anchors.retain(|a| !a.text.is_empty() || !a.find.is_empty());
-    dedupe_anchors(&mut parsed.anchors);
+    if mode == MacroMode::EditSuggestion {
+        filter_edit_anchors(&mut parsed.anchors);
+    }
+    dedupe_anchors(&mut parsed.anchors, mode);
     cap_anchors(&mut parsed.anchors, mode);
 }
 
@@ -178,6 +285,47 @@ mod tests {
         let p = postprocess_model_response(raw, MacroMode::Read, 1).unwrap();
         assert_eq!(p.parsed.anchors.len(), 1);
         assert_eq!(p.parsed.anchors[0].text, "Save");
+    }
+
+    #[test]
+    fn postprocess_accepts_replacement_alias() {
+        let raw = r#"{"summary":"ok","anchors":[{"label":"a","text":"teh","find":"teh","replacement":"the"}],"boxes":[]}"#;
+        let p = postprocess_model_response(raw, MacroMode::EditSuggestion, 1).unwrap();
+        assert_eq!(p.parsed.anchors[0].replace, "the");
+    }
+
+    #[test]
+    fn edit_syncs_text_from_find() {
+        let raw = r#"{"summary":"ok","anchors":[{"label":"a","find":"teh","replace":"the"}],"boxes":[]}"#;
+        let p = postprocess_model_response(raw, MacroMode::EditSuggestion, 1).unwrap();
+        assert_eq!(p.parsed.anchors[0].text, "teh");
+        assert_eq!(p.parsed.anchors[0].find, "teh");
+    }
+
+    #[test]
+    fn edit_dedupes_by_find_not_text() {
+        let raw = r#"{"summary":"ok","anchors":[
+            {"label":"a","text":"foo bar","find":"foo","replace":"food","sliceIndex":0},
+            {"label":"b","text":"foo","find":"foo","replace":"food","sliceIndex":0}
+        ],"boxes":[]}"#;
+        let p = postprocess_model_response(raw, MacroMode::EditSuggestion, 1).unwrap();
+        assert_eq!(p.parsed.anchors.len(), 1);
+    }
+
+    #[test]
+    fn edit_drops_noop_find_equals_replace() {
+        let raw = r#"{"summary":"ok","anchors":[{"label":"a","text":"same","find":"same","replace":"same"}],"boxes":[]}"#;
+        let p = postprocess_model_response(raw, MacroMode::EditSuggestion, 1).unwrap();
+        assert!(p.parsed.anchors.is_empty());
+    }
+
+    #[test]
+    fn edit_promotes_legacy_boxes_with_find() {
+        let raw = r#"{"summary":"ok","anchors":[],"boxes":[{"label":"x","x":1,"y":2,"w":3,"h":4,"find":"[x]","replace":"y"}]}"#;
+        let p = postprocess_model_response(raw, MacroMode::EditSuggestion, 1).unwrap();
+        assert_eq!(p.parsed.anchors.len(), 1);
+        assert_eq!(p.parsed.anchors[0].find, "[x]");
+        assert_eq!(p.parsed.anchors[0].replace, "y");
     }
 
     #[test]

@@ -226,6 +226,14 @@ function App() {
     setMacros((m) => m.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   };
 
+  const quitApp = async () => {
+    try {
+      await invoke("quit_app");
+    } catch (e) {
+      setToast(String(e));
+    }
+  };
+
   const runAiTest = async () => {
     const content = aiTestPrompt.trim() || "Hello";
     setAiTestBusy(true);
@@ -390,9 +398,14 @@ function App() {
             <h2 id="settings-title" className="sheet-title">
               Settings
             </h2>
-            <button type="button" className="sheet-close" onClick={() => setSettingsOpen(false)}>
-              Close
-            </button>
+            <div className="sheet-head-actions">
+              <button type="button" className="sheet-quit" onClick={() => void quitApp()}>
+                Quit
+              </button>
+              <button type="button" className="sheet-close" onClick={() => setSettingsOpen(false)}>
+                Close
+              </button>
+            </div>
           </div>
           <div className="sheet-body sheet-scroll">
             <p className="sheet-lead">

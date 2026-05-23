@@ -216,7 +216,7 @@ pub fn crop_to_content(img: DynamicImage) -> DynamicImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgb;
+    use image::{Rgb, RgbImage};
 
     fn framed_content(fw: u32, fh: u32, border: u32, outer: u8) -> DynamicImage {
         let mut img = RgbImage::new(fw, fh);

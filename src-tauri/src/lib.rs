@@ -197,9 +197,16 @@ pub struct ModelBox {
     /// `editSuggestion` mode: short rationale for find/replace (nametag).
     #[serde(default)]
     pub recommendation: String,
-    #[serde(default)]
+    #[serde(default, alias = "findText", alias = "find_text", alias = "oldText", alias = "old")]
     pub find: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "replacement",
+        alias = "newText",
+        alias = "new_text",
+        alias = "suggestedText",
+        alias = "suggestion"
+    )]
     pub replace: String,
 }
 
@@ -209,6 +216,7 @@ pub struct ModelBox {
 pub struct ModelTextAnchor {
     pub label: String,
     /// Substring that should appear verbatim (or very close) in visible UI / OCR.
+    #[serde(default, alias = "anchorText", alias = "visibleText", alias = "snippet")]
     pub text: String,
     /// When multiple scroll-capture PNGs are attached, which image (`0` = first/top) contains this text.
     #[serde(default)]
@@ -216,9 +224,16 @@ pub struct ModelTextAnchor {
     #[serde(default)]
     pub recommendation: String,
     /// Literal find / replace for v1 execute (shown in result panel + overlay when present).
-    #[serde(default)]
+    #[serde(default, alias = "findText", alias = "find_text", alias = "oldText", alias = "old")]
     pub find: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "replacement",
+        alias = "newText",
+        alias = "new_text",
+        alias = "suggestedText",
+        alias = "suggestion"
+    )]
     pub replace: String,
 }
 
@@ -1620,6 +1635,19 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
         };
 
         let capture_ok = slices_opt.is_some();
+        let scroll_slice_count = slices_opt.as_ref().map(|s| s.len()).unwrap_or(0);
+
+        // Multi-slice capture ends at the bottom of the document. Rewind before the AI call so the
+        // user is not stuck at the last slice while waiting for the model.
+        #[cfg(windows)]
+        if use_scroll_capture && scroll_slice_count > 1 {
+            emit_macro_busy(&app, true, Some(0.40), Some("rewind"));
+            if let Err(e) =
+                scroll_capture::rewind_to_first_slice_after_capture(&app, scroll_slice_count)
+            {
+                eprintln!("scope: rewind to first slice after capture: {e}");
+            }
+        }
 
         let (prompt_sent, reply, overlay_bundle_opt, _meta_opt, edit_targets_opt) = if let Some(
             ref slices,
@@ -1916,21 +1944,6 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             .unwrap_or(false);
         let skip_macro_panel = m.mode == MacroMode::EditSuggestion;
 
-        let scroll_slice_count = slices_opt.as_ref().map(|s| s.len()).unwrap_or(0);
-
-        // After multi-slice scroll capture the viewport is at the **bottom** slice. Always rewind
-        // to the top here — not only when OCR produced overlay boxes. Otherwise a run where every
-        // anchor misses OCR (or JSON failed) leaves the document scrolled down with no navigation
-        // logs and no way to continue from slice 0.
-        #[cfg(windows)]
-        if m.scroll_capture && scroll_slice_count > 1 {
-            if let Err(e) =
-                scroll_capture::rewind_to_first_slice_after_capture(&app, scroll_slice_count)
-            {
-                eprintln!("scope: rewind to first slice after capture: {e}");
-            }
-        }
-
         if !skip_macro_panel {
             if let Err(e) = show_macro_result_window(&app, payload.clone()) {
                 eprintln!("scope: macro result window: {e}");
@@ -1950,8 +1963,8 @@ fn run_macro_hotkey_flow(app: &AppHandle, macro_id: String) {
             } else {
                 let total_slices_u32: u32 = scroll_slice_count.try_into().unwrap_or(u32::MAX);
 
-                // Rewind already ran above for multi-slice capture. From slice 0, scroll down to
-                // the first step's slice so we always approach the target from above (last slice may
+                // Rewind to slice 0 already ran right after capture (before the AI call). Scroll down
+                // to the first step's slice so we always approach the target from above (last slice may
                 // be partial → up-only math is unreliable).
                 #[cfg(not(windows))]
                 let viewport_slice: u32 = 0;
@@ -2108,6 +2121,28 @@ fn hide_macro_result_window(app: tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     };
     w.hide().map_err(|e| e.to_string())
+}
+
+/// Tear down webviews on the main thread, then exit (avoids WebView2 window-class warnings on Windows).
+fn graceful_quit(app: &AppHandle) {
+    overlay_dismiss_impl(app);
+    for label in [OVERLAY_LABEL, MACRO_RESULT_LABEL, "main"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.close();
+        }
+    }
+    app.exit(0);
+}
+
+/// Exit the Scope process (Settings → Quit).
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    let fallback = app.clone();
+    let main = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || graceful_quit(&main)) {
+        eprintln!("scope: quit on main thread failed ({e}); exiting anyway");
+        fallback.exit(0);
+    }
 }
 
 /// One-shot chat completion (non-streaming). Keys and default provider come from `src-tauri/.env`.
@@ -2720,6 +2755,7 @@ pub fn run() {
             execute_find_replace,
             get_captures_dir,
             hide_macro_result_window,
+            quit_app,
             load_macros,
             mint_automation_approval,
             revoke_automation_approval,

@@ -21,77 +21,88 @@ const L0_PLATFORM: &str = concat!(
     "\n• Scope may scroll, click, or type only after explicit user approval in the app; you only return JSON suggestions.",
 );
 
-// --- L1: shared output contract ---
-const L1_OUTPUT_CONTRACT: &str = concat!(
-    "\n\nOutput JSON (one object, minified):",
-    r#" {"summary":"...","anchors":[{"label":"...","text":"..."}],"boxes":[]} "#,
-    "\n\n`anchors` (preferred): each item highlights something on screen.",
-    "\n• `text` — a **short literal substring already visible in the attached screenshot** (button, heading, label). Copy it character-for-character from the image. This is **not** part of your answer: do not write `summary` text here, do not paraphrase, do not invent. The app OCR-verifies every anchor against the capture before highlighting; text that is not on screen is removed.",
-    "\n• `label` — short human name for the highlight (not shown as OCR input).",
-    "\n• `sliceIndex` — required when multiple images are attached (see multi-slice section).",
-    "\n\n`summary` — your main answer for the **Scope result panel** (a separate UI the screenshots do not include). Write freely here. **Do not reuse `summary` sentences as `anchors[].text`.** Anchors and summary are independent: summary explains; anchors only quote visible pixels.",
-    "\n\n`boxes` (legacy): pixel rects `{label,x,y,w,h}` on the screenshot grid. Use only if you cannot provide OCR-friendly `text`. Prefer `anchors`.",
+// --- L1: shared output contract (field definitions) ---
+const L1_OUTPUT_FIELDS: &str = concat!(
+    "\n\nOutput: one minified JSON object with keys `summary`, `anchors`, `boxes`.",
+    "\n\n`anchors` (always preferred):",
+    "\n• `text` — short literal substring **visible in the screenshot** (OCR probe). Copy character-for-character from the image. Usually identical to `find` in edit mode.",
+    "\n• `label` — short human name (not sent to OCR).",
+    "\n• `sliceIndex` — 0-based capture index when multiple images are attached (required for multi-slice).",
+    "\n\n`summary` — brief note for the Scope result panel. **Does not edit the document.** Never put the only copy of replacement wording here.",
+    "\n\n`boxes` — legacy pixel rects `{label,x,y,w,h,sliceIndex?}` only when OCR-friendly `text` is impossible. Do not use `boxes` if you can anchor by text.",
 );
 
-// --- L1: read mode ---
+const L1_OUTPUT_EXAMPLE_READ: &str = concat!(
+    "\n\nExample (read mode):",
+    r#" {"summary":"Two issues noted.","anchors":[{"label":"save","text":"Save","sliceIndex":0}],"boxes":[]} "#,
+);
+
+const L1_OUTPUT_EXAMPLE_EDIT: &str = concat!(
+    "\n\nExample (edit mode — include **all** fields on every anchor):",
+    r#" {"summary":"Fixed one typo.","anchors":[{"label":"typo","text":"teh","sliceIndex":0,"recommendation":"misspelling","find":"teh","replace":"the"}],"boxes":[]} "#,
+    "\n\nField roles (edit):",
+    "\n• `text` — visible substring for highlight/OCR (quote from image).",
+    "\n• `find` — exact span the app selects and deletes before typing `replace` (usually equals `text`, or a shorter unique substring).",
+    "\n• `replace` — new text for that span only (empty string = delete). **Required** on every edit anchor unless the Task explicitly asks to delete.",
+    "\n• `recommendation` — one short rationale for the user (nametag). **Not** the replacement text.",
+    "\n\n**Execute uses only `find` → `replace`.** Missing `replace` means delete-only. Wording only in `summary` or `recommendation` does nothing.",
+);
+
+const L1_ANCHOR_CARDINALITY: &str = concat!(
+    "\n\nAnchor cardinality:",
+    "\n• Task names a fixed count → return exactly that many anchors.",
+    "\n• Otherwise → fewest anchors that satisfy the Task (typically 1–4).",
+    "\n• Hard cap 8 unless the Task clearly needs more.",
+    "\n\nIgnore unless the Task mentions them: browser chrome, toolbars, sidebars, inbox lists, toasts, ads.",
+);
+
 const L1_READ: &str = concat!(
-    "\n\n**Read mode** — explain, locate, or compare; do not propose find/replace unless the Task explicitly asks.",
-    "\n\nAnchor cardinality (obey the Task):",
-    "\n• Task names a fixed count (two, both, top three, every item, …) → return exactly that many anchors for those targets.",
-    "\n• Otherwise → the **fewest** anchors that substantiate your `summary` (typically 1–4). One anchor per distinct target.",
-    "\n• Hard cap 8 anchors unless the Task clearly requires listing many items.",
-    "\n\nWhat to ignore unless the Task mentions it: browser tabs and URL bar, IDE sidebars and file trees, inbox lists, toolbars, menus, notification toasts, ads, scrollbars, status bars.",
+    "\n\n**Read mode** — explain, locate, or compare. Do not include `find` / `replace`.",
     "\n\nQuality:",
-    "\n• Each anchor must cite **visible** UI that backs up your `summary` — but `text` must still be copied from the image, not from what you wrote in `summary`.",
-    "\n• Do not highlight decorative or unrelated UI just because it is visible.",
-    "\n• `summary` explains; `anchors[].text` only **points at** visible UI. If you cannot quote exact on-screen words, omit that anchor.",
+    "\n• Each anchor's `text` must appear on screen; the app OCR-verifies and drops anchors that do not match.",
+    "\n• Do not copy sentences from your `summary` into `text`.",
 );
 
-// --- L1: edit mode (appended on top of shared contract; read-mode cardinality still applies) ---
 const L1_EDIT: &str = concat!(
-    "\n\n**Edit mode** — suggest literal find/replace edits the user may Execute after approval.",
-    "\n\nPer anchor, also include:",
-    "\n• `recommendation` — short rationale (nametag above the highlight).",
-    "\n• `find` — exact characters to select in the document (usually same as `text` or a unique substring of it).",
-    "\n• `replace` — text that replaces **only** the `find` span; surrounding text before and after stays untouched.",
-    "\n\nLiteral match rules (critical):",
-    "\n• `find` must match the document character-for-character: brackets, digits, spaces, quotes, and casing exactly as shown. The app types `find` verbatim.",
-    "\n• If you are not certain of every character, **shorten** `find` to a substring you can read with certainty rather than guessing.",
-    "\n• Pick `find` text that occurs once in the document body on that slice so Execute hits the right place.",
-    "\n\n`replace` rules:",
-    "\n• Do not repeat words already immediately before or after `find`.",
-    "\n• Do not echo trailing punctuation that already follows `find`.",
-    "\n• Empty `replace` means delete the `find` span.",
-    "\n• Do not use placeholder tokens (`TODO`, `REPLACED`, `LOREM`, `<text>`, etc.) unless the Task asks for placeholders.",
-    "\n• Read paragraphs around `find` (and earlier slices) and match the document's topic, tone, and formatting.",
-    "\n\nScope:",
-    "\n• Edits apply in the **document/content area** only — not tabs, toolbars, menus, file trees, or autocomplete popups.",
-    "\n• Only propose an edit when there is a concrete change (typo, grammar, placeholder, factual fix, requested rewrite).",
-    "\n• If nothing in the document matches the Task, return `\"anchors\":[]` and explain in `summary`.",
-    "\n• At most 8 edit anchors unless the Task requests more.",
+    "\n\n**Edit mode** — one anchor per distinct edit the user can Execute.",
+    "\n\nRules:",
+    "\n• Every anchor needs non-empty `find` and `replace` (or `replace:\"\"` only when the Task asks to delete that span).",
+    "\n• `find` must match the document character-for-character (case, spaces, punctuation, brackets). The app types it verbatim.",
+    "\n• If unsure of every character, shorten `find` to a substring you can read with certainty.",
+    "\n• Choose `find` that appears once on that slice so Execute hits the right place.",
+    "\n• `replace` must not repeat words already before/after `find`, and must not duplicate trailing punctuation already on screen.",
+    "\n• `find` and `replace` must differ unless the Task is delete-only (`replace` empty).",
+    "\n• Document body only — not tabs, menus, toolbars, or autocomplete.",
+    "\n• If nothing to change, return `\"anchors\":[]` and explain in `summary`.",
 );
 
-// --- L2: multi-slice ---
 const L2_MULTISLICE: &str = concat!(
-    "\n\n**Multiple screenshots** — attached in top-to-bottom scroll order (same window).",
-    "\n• **Capture slice** index 0 = top of the document; index N−1 = bottom (full scroll capture).",
-    "\n• Fewer images may be attached than captures (near-duplicates omitted); `sliceIndex` always refers to **capture** index, not attachment order.",
-    "\n• Each PNG has its own pixel grid. Legacy `boxes` coordinates are relative to the slice named by `sliceIndex`.",
-    "\n• Set `sliceIndex` on every anchor/box to the capture that **visibly contains** that `text`. Wrong slice → wrong highlight or wrong Execute target.",
-    "\n• Adjacent slices may overlap. Do not anchor the same paragraph twice — choose the slice where it is fully readable.",
+    "\n\n**Multiple screenshots** (top-to-bottom scroll order):",
+    "\n• Capture slice 0 = top of document; slice N−1 = bottom.",
+    "\n• Fewer images may attach than captures; `sliceIndex` is always the **capture** index (0..N−1), not attachment order.",
+    "\n• Set `sliceIndex` on every anchor to the capture where `text` / `find` is visible.",
+    "\n• Do not duplicate the same paragraph on adjacent slices — pick the slice where it is fully readable.",
 );
 
 const L2_MULTISLICE_EDIT: &str = concat!(
-    "\n• Before writing any `replace`, read all slices for document context (intro/title often sets tone for later edits).",
-    "\n• `sliceIndex` must be the slice where `find` appears; the app scrolls there before typing.",
+    "\n• Read all slices for context before writing `replace` on lower slices.",
+    "\n• `sliceIndex` must be the slice where `find` appears.",
 );
 
 pub fn build_system_text(m: &MacroDef, slice_count: usize) -> String {
     let mut s = String::from(L0_PLATFORM);
-    s.push_str(L1_OUTPUT_CONTRACT);
-    s.push_str(L1_READ);
-    if m.mode == MacroMode::EditSuggestion {
-        s.push_str(L1_EDIT);
+    s.push_str(L1_OUTPUT_FIELDS);
+    match m.mode {
+        MacroMode::Read => {
+            s.push_str(L1_OUTPUT_EXAMPLE_READ);
+            s.push_str(L1_ANCHOR_CARDINALITY);
+            s.push_str(L1_READ);
+        }
+        MacroMode::EditSuggestion => {
+            s.push_str(L1_OUTPUT_EXAMPLE_EDIT);
+            s.push_str(L1_ANCHOR_CARDINALITY);
+            s.push_str(L1_EDIT);
+        }
     }
     if slice_count > 1 {
         s.push_str(L2_MULTISLICE);
@@ -106,6 +117,12 @@ fn build_user_text(prepared: &PreparedMacro) -> String {
     let m = &prepared.def;
     let hk = m.shortcut.trim();
     let hk = if hk.is_empty() { "(none)" } else { hk };
+    let mode_line = match m.mode {
+        MacroMode::Read => "Mode: read — anchors need `text` only (highlights, no Execute).\n",
+        MacroMode::EditSuggestion => {
+            "Mode: editSuggestion — every anchor needs `text`, `find`, `replace`, and `recommendation`; Execute uses find→replace only.\n"
+        }
+    };
     let (w, h) = prepared.screenshot_px;
     let size_line = if w > 0 && h > 0 {
         format!(
@@ -143,7 +160,7 @@ fn build_user_text(prepared: &PreparedMacro) -> String {
         String::new()
     };
     format!(
-        "Macro:{}\nHotkey:{hk}\n{size_line}{slices_line}\nTask:\n{}",
+        "Macro:{}\nHotkey:{hk}\n{mode_line}{size_line}{slices_line}\nTask:\n{}",
         m.name, m.description
     )
 }
@@ -175,4 +192,45 @@ pub fn build_prompt_log(prepared: &PreparedMacro) -> String {
         build_system_text(&prepared.def, prepared.slice_count),
         build_user_text(prepared)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::MacroMode;
+
+    #[test]
+    fn edit_system_prompt_includes_find_replace_example() {
+        let m = MacroDef {
+            id: "t".into(),
+            name: "Test".into(),
+            description: "Fix typos".into(),
+            shortcut: String::new(),
+            trigger: String::new(),
+            mode: MacroMode::EditSuggestion,
+            scroll_capture: false,
+        };
+        let s = build_system_text(&m, 1);
+        assert!(s.contains("\"find\""));
+        assert!(s.contains("\"replace\""));
+        assert!(s.contains("Field roles (edit)"));
+        assert!(!s.contains("Do not include `find`"));
+        assert!(s.contains("Execute uses only"));
+    }
+
+    #[test]
+    fn read_system_prompt_omits_edit_execute_warning() {
+        let m = MacroDef {
+            id: "t".into(),
+            name: "Test".into(),
+            description: "Summarize".into(),
+            shortcut: String::new(),
+            trigger: String::new(),
+            mode: MacroMode::Read,
+            scroll_capture: false,
+        };
+        let s = build_system_text(&m, 1);
+        assert!(s.contains("Do not include `find`"));
+        assert!(!s.contains("Execute uses only"));
+    }
 }
