@@ -259,6 +259,7 @@ fn send_wheel_notches_at_screen_point(
 #[cfg(windows)]
 struct ScrollCaptureGuard;
 
+#[cfg(windows)]
 impl Drop for ScrollCaptureGuard {
     fn drop(&mut self) {
         SCROLL_CAPTURE_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -270,6 +271,7 @@ fn scroll_capture_progress(captured: usize, max_slices: usize) -> f32 {
     (captured as f32 / max_slices.max(1) as f32) * 0.33
 }
 
+#[cfg(windows)]
 pub fn capture_scroll_slices(
     app: &AppHandle,
     max_slices: usize,
